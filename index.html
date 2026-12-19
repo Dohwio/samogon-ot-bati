@@ -1887,18 +1887,19 @@ function startPoll() {
         stopPoll();
         const code = (j.exitCode !== undefined && j.exitCode !== null) ? j.exitCode : "?";
         const info = exitCodeInfo(code);
+        const who = j.exe ? `«${j.exe}» ` : "";
         if (!stagesDone) {
-          failReason = `процесс завершился на середине подготовки (код ${code}${info ? " · " + info[0] : ""})`;
-          log(`✗ Процесс завершился до конца подготовки, код выхода ${code}`, "err");
+          failReason = `${who}завершился на середине подготовки (код ${code}${info ? " · " + info[0] : ""})`;
+          log(`✗ Процесс завершился до конца подготовки: ${j.exe || "?"}, код выхода ${code}`, "err");
           if (info) {
             log("  → " + info[1], "warn");
-            toast("Запуск прерван", `код ${code} · ${info[0]}`);
+            toast("Запуск прерван", `${j.exe || ""} · код ${code} · ${info[0]}`);
           }
         } else {
           launching = false;
           resetLaunchBtn();
           $("#progStage").textContent = (code === 0) ? "Игра завершена · код 0" : `Завершена · код выхода ${code}${info ? " · " + info[0] : ""}`;
-          log(`Процесс завершён, код выхода ${code}${info ? " — " + info[1] : ""}`, code === 0 ? "info" : "warn");
+          log(`Процесс завершён (${j.exe || "?"}), код выхода ${code}${info ? " — " + info[1] : ""}`, code === 0 ? "info" : "warn");
           toast("Игра закрыта", `код ${code}${info ? " · " + info[0] : ""}`);
         }
       }
