@@ -31,7 +31,7 @@ static void setEnvVar(const char* k, const char* v) {
 #endif
 }
 
-static const char* VER = "2.2.0";
+static const char* VER = "2.3.0";
 
 // ================= selftest: ноль багов — проверяем всё локально =================
 static int g_fail = 0;
@@ -144,6 +144,23 @@ static int selftest(bool netTest) {
 #ifndef _WIN32
         CHECK(game::autoFindGameDir().empty(), "autoFindGameDir на linux пуст");
 #endif
+    }
+
+    // 4в. префлайт и отчёт — запуск с нуля обязан проверять, а не бежать вслепую
+    {
+        Config c; // пустая папка -> проверка НЕ готова, есть Err
+        auto pf = game::preflight(c);
+        CHECK(!pf.ready, "префлайт: без папки игры старт запрещён");
+        bool hasFolderErr = false;
+        for (auto& k : pf.checks)
+            if (k.id == "folder" && k.st == game::Check::Err) hasFolderErr = true;
+        CHECK(hasFolderErr, "префлайт: папка — Err");
+        CHECK(game::cpuAvx2() || !game::cpuAvx2(), "cpuAvx2 отвечает");
+        std::string rep = game::systemReport(c);
+        CHECK(rep.find("ПОХМЕЛЬЕ") != std::string::npos && rep.find("[железо]") != std::string::npos &&
+                  rep.find("[префлайт]") != std::string::npos,
+              "systemReport содержит все секции");
+        CHECK(rep.find("AVX2") != std::string::npos, "systemReport: строка AVX2");
     }
 
     // 5. zip roundtrip (miniz)

@@ -50,6 +50,35 @@ std::string autoFindGameDir();
 // видеопамять в МБ (Windows/DXGI); 0 — неизвестно
 int detectVramMb();
 
+// ================= ПРЕФЛАЙТ: запуск с нуля — сначала проверка, потом старт =================
+struct Check {
+    std::string id;     // machine id: folder/exe/dll/runner/hw/disk/data
+    std::string title;  // «папка», «exe», ...
+    enum St { Ok = 0, Warn = 1, Err = 2 } st = Ok;
+    std::string detail; // что не так / что в порядке
+    bool fixable = false; // можно починить автоматически (кнопка «ИСПРАВИТЬ»)
+};
+// все проверки без изменений системы; ready = нет Err
+struct Preflight {
+    std::vector<Check> checks;
+    bool ready = false;
+};
+Preflight preflight(const Config& c);
+// авто-ремонт того, что fixable: dll из папки пакета, создание каталогов
+bool autoRepair(std::string* msg);
+// текстовый отчёт для юзера (железо, файлы, конфиг, хвост лога) — «создать отчёт»
+std::string systemReport(const Config& c);
+
+// железо: AVX2 есть? (слой требует x86-64-v3); GPU через DXGI
+bool cpuAvx2();
+struct GpuInfo {
+    std::string name;
+    int vramMb = 0;
+    int vendor = 0; // 0x10DE NVIDIA, 0x1002 AMD, 0x8086 Intel
+    bool d3d12 = false;
+};
+std::vector<GpuInfo> listGpus(); // пусто вне Windows
+
 // ---------- сейвы VODKA ----------
 struct SaveSrc {
     std::string path;   // найденная папка

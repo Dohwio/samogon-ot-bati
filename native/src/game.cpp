@@ -6,6 +6,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
 #include <fstream>
 #include <map>
 #include <mutex>
@@ -13,12 +14,19 @@
 #include <sstream>
 #include <thread>
 
+#ifdef _WIN32
+#include <cpuid.h>
+#else
+#include <cpuid.h>
+#endif
+
 #include "core.hpp"
 #include "runtimes.hpp"
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <d3d12.h>
 #include <dxgi.h>
 #include <tlhelp32.h>
 #else
@@ -683,9 +691,292 @@ int detectVramMb() {
 #endif
 }
 
+// ================= ПРЕФЛАЙТ / ОТЧЁТ: запуск с нуля =================
+namespace {
+std::string nowStr() {
+    char b[32];
+    std::time_t t = std::time(nullptr);
+    std::tm tmv{};
+#ifdef _WIN32
+    localtime_s(&tmv, &t);
+#else
+    localtime_r(&t, &tmv);
+#endif
+    std::strftime(b, sizeof(b), "%Y-%m-%d %H:%M:%S", &tmv);
+    return b;
+}
+int64_t freeSpaceGb(const std::string& dir) {
+    std::error_code ec;
+    auto si = fs::space(strToPath(dir.empty() ? exeDir() : dir), ec);
+    if (ec) return -1;
+    return int64_t(si.available / (1024ULL * 1024 * 1024));
+}
+} // namespace
+
+bool cpuAvx2() {
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__)
+    unsigned eax = 0, ebx = 0, ecx = 0, edx = 0;
+    if (!__get_cpuid(1, &eax, &ebx, &ecx, &edx)) return false;
+    if (!(ecx & (1u << 27)) || !(ecx & (1u << 28))) return false; // OSXSAVE + AVX
+    if (!__get_cpuid_count(7, 0, &eax, &ebx, &ecx, &edx)) return false;
+    return (ebx & (1u << 5)) != 0; // AVX2
+#else
+    return true; // не-x86 — слой тут не запускаем, чек пропускаем
+#endif
+}
+
+std::vector<GpuInfo> listGpus() {
+    std::vector<GpuInfo> out;
+#ifdef _WIN32
+    IDXGIFactory1* f = nullptr;
+    if (FAILED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), (void**)&f)) || !f) return out;
+    for (UINT i = 0;; i++) {
+        IDXGIAdapter1* a = nullptr;
+        if (f->EnumAdapters1(i, &a) == DXGI_ERROR_NOT_FOUND) break;
+        if (a) {
+            DXGI_ADAPTER_DESC1 d{};
+            if (a->GetDesc1(&d) == S_OK && !(d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE)) {
+                GpuInfo g;
+                g.name = utf8FromWide(d.Description);
+                g.vramMb = int(d.DedicatedVideoMemory >> 20);
+                g.vendor = int(d.VendorId);
+                ID3D12Device* dev = nullptr;
+                g.d3d12 = SUCCEEDED(
+                    D3D12CreateDevice(a, D3D_FEATURE_LEVEL_12_0, __uuidof(ID3D12Device), (void**)&dev));
+                if (dev) dev->Release();
+                out.push_back(g);
+            }
+            a->Release();
+        }
+    }
+    f->Release();
+#endif
+    return out;
+}
+
+Preflight preflight(const Config& c) {
+    Preflight pf;
+    auto add = [&](const char* id, const char* title, Check::St st, const std::string& detail,
+                   bool fixable = false) {
+        Check k;
+        k.id = id;
+        k.title = title;
+        k.st = st;
+        k.detail = detail;
+        k.fixable = fixable;
+        pf.checks.push_back(k);
+    };
+
+    // 1) папка
+    if (c.gameDir.empty())
+        add("folder", "папка", Check::Err, "не указана — выбери папку с игрой");
+    else if (!dirExists(c.gameDir))
+        add("folder", "папка", Check::Err, "не найдена: " + c.gameDir, false);
+    else
+        add("folder", "папка", Check::Ok, c.gameDir);
+
+    // 2) exe
+    std::string perr;
+    std::string target = pickExe(c.gameDir, c.exe, &perr);
+    if (target.empty())
+        add("exe", "exe", Check::Err, perr.empty() ? "exe игры не найден" : perr);
+    else {
+        int64_t sz = fileSize(target);
+        if (sz >= 0 && sz < 512 * 1024)
+            add("exe", "exe", Check::Warn,
+                pathToStr(strToPath(target).filename()) + " подозрительно маленький (" +
+                    std::to_string(sz / 1024) + " КБ)");
+        else
+            add("exe", "exe", Check::Ok, pathToStr(strToPath(target).filename()));
+    }
+
+    // 3) dll игры (xmem, d3d12_xs, ...) — чинится из папки пакета
+    std::string exeDirG = target.empty() ? c.gameDir : pathToStr(strToPath(target).parent_path());
+    auto miss = target.empty() ? std::vector<std::string>{} : missingGameDlls(exeDirG);
+    if (target.empty())
+        add("dll", "dll игры", Check::Warn, "проверим после выбора exe");
+    else if (!miss.empty()) {
+        std::string d = "нет " + std::to_string(miss.size()) + ": " + miss[0];
+        if (miss.size() > 1) d += " …";
+        add("dll", "dll игры", Check::Err, d + " — авто-ремонт найдёт в пакете", true);
+    } else
+        add("dll", "dll игры", Check::Ok, "все на месте");
+
+    // 4) слой
+    std::string rEx;
+    try {
+        if (c.extra.contains("settings") && c.extra["settings"].is_object() &&
+            c.extra["settings"].contains("runner") &&
+            c.extra["settings"]["runner"].is_string())
+            rEx = c.extra["settings"]["runner"].get<std::string>();
+    } catch (...) {
+    }
+    std::string runner = resolveRunner(c.gameDir, rEx);
+    if (!runner.empty())
+        add("runner", "слой", Check::Ok, runnerLabel(runner));
+    else if (rt::installed("runner", nullptr, nullptr))
+        add("runner", "слой", Check::Ok, "свой VODKA в рантаймах");
+    else
+        add("runner", "слой", Check::Warn, "скачается при запуске (25 МБ)");
+
+    // 5) железо: AVX2 (жёстко), GPU (DXGI)
+    if (!cpuAvx2())
+        add("hw", "процессор", Check::Err,
+            "нет AVX2 — слой VODKA не запустить (нужен x86-64-v3)");
+    else
+        add("hw", "процессор", Check::Ok, "AVX2 есть");
+    auto gpus = listGpus();
+    if (gpus.empty()) {
+        add("gpu", "видеокарта", Check::Warn, "не определена (DXGI)");
+    } else {
+        GpuInfo& g = gpus[0];
+        std::string who = g.name + " " + std::to_string(g.vramMb / 1024) + " ГБ";
+        if (!g.d3d12)
+            add("gpu", "видеокарта", Check::Err, who + " — нет D3D12 level12.0");
+        else if (g.vendor == 0x10DE)
+            add("gpu", "видеокарта", Check::Ok, who + " · D3D12 ок");
+        else
+            add("gpu", "видеокарта", Check::Warn,
+                who + " — слой официально заточен под NVIDIA RTX");
+    }
+
+    // 6) диск
+    int64_t gb = freeSpaceGb(c.gameDir);
+    if (gb < 0)
+        add("disk", "диск", Check::Warn, "место не проверить");
+    else if (gb < 15)
+        add("disk", "диск", Check::Err, "мало места: " + std::to_string(gb) + " ГБ (нужно ≥15)");
+    else
+        add("disk", "диск", Check::Ok, std::to_string(gb) + " ГБ свободно");
+
+    // 7) данные/локи
+    if (!dirExists(instanceDir())) {
+        std::string e;
+        bool ok = mkDir(instanceDir()) && fileExists(dataRoot() + "/.lock");
+        add("data", "данные", ok ? Check::Ok : Check::Err,
+            ok ? instanceDir() : "каталог данных не создаётся: " + instanceDir(), !ok);
+    } else
+        add("data", "данные", Check::Ok, instanceDir());
+
+    pf.ready = true;
+    for (auto& k : pf.checks)
+        if (k.st == Check::Err) pf.ready = false;
+    return pf;
+}
+
+bool autoRepair(std::string* msg) {
+    std::string out;
+    Config c = cfgLoad();
+    std::string perr;
+    std::string target = pickExe(c.gameDir, c.exe, &perr);
+    if (!target.empty()) {
+        std::string exeDirG = pathToStr(strToPath(target).parent_path());
+        auto miss = missingGameDlls(exeDirG);
+        if (!miss.empty()) {
+            std::vector<std::string> copied;
+            std::string ferr;
+            int n = fetchGameDlls(exeDirG, &copied, &ferr);
+            if (n > 0) out += "dll скопировано из пакета: " + std::to_string(n);
+            auto still = missingGameDlls(exeDirG);
+            if (!still.empty()) {
+                if (msg)
+                    *msg = (out.empty() ? "" : out + "; ") + "не нашлось: " + still[0] +
+                           " — положи рядом с exe";
+                return false;
+            }
+            if (out.empty()) out = "dll в порядке";
+        } else if (out.empty())
+            out = "dll в порядке";
+    }
+    if (!dirExists(instanceDir())) mkDir(instanceDir());
+    if (!fileExists(dataRoot() + "/.lock")) mkDir(dataRoot());
+    if (msg) *msg = out.empty() ? "ремонт не требуется" : out;
+    logLine(LogLevel::Ok, "авто-ремонт: " + (msg ? *msg : out));
+    return true;
+}
+
+std::string systemReport(const Config& c) {
+    std::string r;
+    r += "ПОХМЕЛЬЕ — отчёт о системе\n";
+    r += "дата: " + nowStr() + "\n\n";
+    r += "[железо]\n";
+    r += "AVX2: " + std::string(cpuAvx2() ? "есть" : "НЕТ — слой не запустить") + "\n";
+    auto gpus = listGpus();
+    if (gpus.empty()) r += "GPU: не определён (DXGI)\n";
+    for (auto& g : gpus) {
+        const char* v = g.vendor == 0x10DE ? "NVIDIA"
+                        : g.vendor == 0x1002 ? "AMD"
+                        : g.vendor == 0x8086 ? "Intel"
+                                             : "другой";
+        r += "GPU: " + g.name + " · " + std::to_string(g.vramMb / 1024) + " ГБ · " + v +
+             " · D3D12 " + (g.d3d12 ? "ок" : "НЕТ") + "\n";
+    }
+    r += "\n[игровые файлы]\n";
+    std::string perr;
+    std::string target = pickExe(c.gameDir, c.exe, &perr);
+    r += "папка: " + (c.gameDir.empty() ? "(не указана)" : c.gameDir) + "\n";
+    r += "exe: " + (target.empty() ? ("НЕ НАЙДЕН (" + perr + ")")
+                                   : target + " (" + std::to_string(fileSize(target) / (1024 * 1024)) +
+                                         " МБ)") +
+            "\n";
+    if (!target.empty()) {
+        auto miss = missingGameDlls(pathToStr(strToPath(target).parent_path()));
+        if (miss.empty()) r += "dll: все на месте\n";
+        else {
+            r += "dll: не хватает " + std::to_string(miss.size()) + " —";
+            for (auto& m : miss) r += " " + m;
+            r += "\n";
+        }
+    }
+    r += "диск свободно: " + std::to_string(freeSpaceGb(c.gameDir)) + " ГБ\n";
+    r += "слой: " + (resolveRunner(c.gameDir, "").empty() ? "не найден (скачается)" : resolveRunner(c.gameDir, "")) +
+            "\n";
+
+    r += "\n[префлайт]\n";
+    for (auto& k : preflight(c).checks)
+        r += std::string(k.st == Check::Ok ? "OK   " : k.st == Check::Warn ? "WARN " : "ERR  ") +
+             k.title + ": " + k.detail + "\n";
+
+    r += "\n[конфиг]\n" + configPath() + "\n";
+    try {
+        if (c.extra.contains("settings") && c.extra["settings"].is_object())
+            r += c.extra["settings"].dump(2) + "\n";
+    } catch (...) {
+    }
+    auto evs = larpEnv(c);
+    if (!evs.empty()) {
+        r += "\n[LARP_* при следующем запуске]\n";
+        for (auto& [k, v] : evs) r += k + "=" + v + "\n";
+    }
+
+    r += "\n[хвост launch.log]\n";
+    std::string ll;
+    if (readFileText(instanceDir() + "/launch.log", &ll, nullptr)) {
+        if (ll.size() > 4000) ll = "…" + ll.substr(ll.size() - 4000);
+        r += ll;
+    } else
+        r += "(пусто — свежий запуск ещё не делался)\n";
+    r += "\n[журнал лаунчера]\n";
+    for (auto& [lv, msg] : logTail(20))
+        r += msg + "\n";
+    return r;
+}
+
 bool launch(std::string* err) {
     Config c = cfgLoad();
+    // лог — с САМОГО первого шага: он больше никогда не будет пустым
+    std::string outLogTop = instanceDir() + "/launch.log";
+    mkDir(instanceDir());
+    {
+        std::ofstream lf(outLogTop, std::ios::trunc);
+        lf << "[launch] " << nowStr() << "\n"
+           << "[launch] gameDir=" << c.gameDir << "\n"
+           << "[launch] exe=" << c.exe << "\n"
+           << "[launch] gpu=" << (listGpus().empty() ? "?" : listGpus()[0].name) << "\n"
+           << "[launch] avx2=" << (cpuAvx2() ? "yes" : "NO") << "\n";
+    }
     if (c.gameDir.empty()) {
+        logLine(LogLevel::Err, "запуск: папка с игрой не указана");
         if (err) *err = "папка с игрой не указана";
         return false;
     }
@@ -843,7 +1134,8 @@ bool launch(std::string* err) {
     std::string outLog = instanceDir() + "/launch.log";
     mkDir(instanceDir());
     HANDLE hOut = CreateFileW(wideFromUtf8(outLog).c_str(), GENERIC_WRITE, FILE_SHARE_READ,
-                              nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+                              nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hOut != INVALID_HANDLE_VALUE) SetFilePointer(hOut, 0, nullptr, FILE_END); // дописываем к заголовку
     STARTUPINFOW si{};
     si.cb = sizeof(si);
     if (hOut != INVALID_HANDLE_VALUE) {
@@ -864,13 +1156,44 @@ bool launch(std::string* err) {
                              &si, &pi);
     if (hOut != INVALID_HANDLE_VALUE) CloseHandle(hOut); // ребёнок унаследовал свою копию
     if (!ok) {
+        DWORD le = GetLastError();
+        logLine(LogLevel::Err, "CreateProcess failed: " + std::to_string(le));
         if (err)
-            *err = "CreateProcess failed (" + std::to_string(GetLastError()) + ") для " +
+            *err = "CreateProcess failed (" + std::to_string(le) + ") для " +
                    (runner.empty() ? target : runner);
         return false;
     }
     CloseHandle(pi.hThread);
     SetPriorityClass(pi.hProcess, HIGH_PRIORITY_CLASS); // кадры не дёргаются из-за фона
+    // контроль старта: мгновенные падения (нет dll, крэш инициализации) ловим сразу
+    bool died = WaitForSingleObject(pi.hProcess, 1500) == WAIT_OBJECT_0;
+    DWORD code = 0;
+    if (died) GetExitCodeProcess(pi.hProcess, &code);
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        g_pid = int64_t(pi.dwProcessId);
+        g_exe = exeName;
+        g_owned = true;
+        g_hadExit = died;
+        g_lastExit = int64_t(int32_t(code));
+        g_running = !died;
+        if (!died)
+            g_watch = std::thread(watchLoop, pi.hProcess); // код выхода — в журнале
+        else
+            CloseHandle(pi.hProcess);
+    }
+    if (died) {
+        std::string dec = decodeExit(int64_t(int32_t(code)));
+        std::ofstream lf(outLog, std::ios::app);
+        lf << "[stage] process died code=" << code << "\n";
+        logLine(LogLevel::Err, "процесс умер сразу, код " + std::to_string(code) +
+                                   (dec.empty() ? "" : (" — " + dec)) + " (см. launch.log)");
+        if (err)
+            *err = "процесс умер сразу, код " + std::to_string(code) +
+                   (dec.empty() ? "" : (" — " + dec)) + " · причина в launch.log";
+        return false;
+    }
+    logLine(LogLevel::Ok, "процесс жив, pid " + std::to_string(pi.dwProcessId));
 #else
     std::string cwd = runner.empty() ? c.gameDir : pathToStr(strToPath(runner).parent_path());
     g_runnerMode = !runner.empty();
@@ -879,7 +1202,7 @@ bool launch(std::string* err) {
         if (chdir(cwd.c_str()) != 0) _exit(127);
         std::string outLog = instanceDir() + "/launch.log";
         mkDir(instanceDir());
-        if (freopen(outLog.c_str(), "w", stdout)) dup2(fileno(stdout), fileno(stderr));
+        if (freopen(outLog.c_str(), "a", stdout)) dup2(fileno(stdout), fileno(stderr));
         auto setP = [](const char* k, const std::string& p) {
             if (!p.empty() && dirExists(p)) setenv(k, p.c_str(), 0);
         };
@@ -903,6 +1226,27 @@ bool launch(std::string* err) {
         if (err) *err = "fork failed";
         return false;
     }
+    // контроль старта: мгновенные падения ловим за1.5 с ДО запуска watch-потока
+    {
+        int st = 0;
+        bool died = false;
+        for (int i = 0; i < 15 && !died; i++) {
+            usleep(100000);
+            pid_t r = waitpid(child, &st, WNOHANG);
+            if (r == child) died = true;
+        }
+        if (died) {
+            int code = WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+            std::ofstream lf(instanceDir() + "/launch.log", std::ios::app);
+            lf << "[stage] process died code=" << code << "\n";
+            logLine(LogLevel::Err, "процесс умер сразу, код " + std::to_string(code) +
+                                       " (см. launch.log)");
+            if (err)
+                *err = "процесс умер сразу, код " + std::to_string(code) +
+                       " · причина в launch.log";
+            return false;
+        }
+    }
     {
         std::lock_guard<std::mutex> lk(g_mu);
         g_proc = child;
@@ -913,6 +1257,7 @@ bool launch(std::string* err) {
         g_hadExit = false;
         g_watch = std::thread(watchLoop, child);
     }
+    logLine(LogLevel::Ok, "процесс жив, pid " + std::to_string(child));
 #endif
     logLine(LogLevel::Ok, "запущен: " + (runner.empty() ? target : runner));
     return true;

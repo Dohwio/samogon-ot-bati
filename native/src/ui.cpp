@@ -36,7 +36,7 @@ namespace {
 
 constexpr int W = 1280, H = 800;
 constexpr int SIDEBAR = 208;
-constexpr const char* VERSION = "2.2.0";
+constexpr const char* VERSION = "2.3.0";
 
 // палитра (батина золотая)
 constexpr SDL_FColor C_BG{0.051f, 0.059f, 0.071f, 1};
@@ -566,7 +566,40 @@ void screenGame() {
             }
             bool explicitRt = !rEx.empty() && fileExists(rEx);
             bool ourRt = rt::installed("runner", nullptr, nullptr);
-            if (!explicitRt && !ourRt) {
+            // префлайт: не бежим вслепую — проверка, авто-ремонт, и только потом старт
+            bool blocked = false;
+            {
+                game::Preflight pf = game::preflight(g_cfg);
+                if (!pf.ready) {
+                    std::string firstErr;
+                    bool allFixable = true;
+                    for (auto& k : pf.checks) {
+                        if (k.st != game::Check::Err) continue;
+                        if (firstErr.empty()) firstErr = k.title + ": " + k.detail;
+                        if (!k.fixable) allFixable = false;
+                    }
+                    if (allFixable) {
+                        std::string rmsg;
+                        if (game::autoRepair(&rmsg) && game::preflight(g_cfg).ready) {
+                            toast("Авто-ремонт", rmsg);
+                            logLine(LogLevel::Ok, "запуск после авто-ремонта: " + rmsg);
+                        } else {
+                            blocked = true;
+                            g_launchErr = rmsg.empty() ? firstErr : rmsg;
+                            logLine(LogLevel::Err, "запуск отменён: " + g_launchErr);
+                            toast("Запуск отменён", g_launchErr);
+                        }
+                    } else {
+                        blocked = true;
+                        g_launchErr = firstErr;
+                        logLine(LogLevel::Err, "запуск заблокирован проверкой: " + firstErr);
+                        toast("Запуск заблокирован", firstErr);
+                    }
+                }
+            }
+            if (blocked) {
+                // старт запрещён — причина в g_launchErr и журнале
+            } else if (!explicitRt && !ourRt) {
                 int rIdx = -1;
                 auto lst = rt::list();
                 for (int i = 0; i < int(lst.size()); i++)
@@ -619,54 +652,80 @@ void screenGame() {
     }
     y += 76;
 
-    // ——— чеклист готовности (readiness checks в VODKA) ———
-    drawText(x, y, "ГОТОВНОСТЬ К ЗАПУСКУ", C_DIM);
-    y += 24;
+    // ——— проверка перед запуском (префлайт, как PC Setup в VODKA) ———
     {
-        bool folderOk = !g_cfg.gameDir.empty() && fs::exists(strToPath(g_cfg.gameDir));
-        bool exeOk = !target.empty();
-        bool rtOk = false;
-        for (auto& it : rt::list()) {
-            std::vector<std::string> fl;
-            int64_t sz = 0;
-            if (rt::installed(it.id, &fl, &sz)) {
-                rtOk = true;
-                break;
+        static game::Preflight g_pf;
+        static Uint64 g_pfAt = 0;
+        Uint64 nowt = SDL_GetTicks();
+        if (g_pfAt == 0 || nowt - g_pfAt > 2000) {
+            g_pf = game::preflight(g_cfg);
+            g_pfAt = nowt;
+        }
+        int nOk = 0, nErr = 0, nWarn = 0;
+        std::string firstBad;
+        bool anyFix = false;
+        for (auto& k : g_pf.checks) {
+            if (k.st == game::Check::Ok) nOk++;
+            else {
+                if (k.st == game::Check::Warn) nWarn++;
+                if (k.st == game::Check::Err) {
+                    nErr++;
+                    if (firstBad.empty()) firstBad = k.title + ": " + k.detail;
+                }
+                if (k.fixable) anyFix = true;
             }
         }
-        bool dataOk = fs::exists(strToPath(dataRoot()));
-        std::string exeDirG =
-            target.empty() ? g_cfg.gameDir : pathToStr(strToPath(target).parent_path());
-        std::string rEx2;
-        try {
-            if (g_cfg.extra.contains("settings") && g_cfg.extra["settings"].is_object() &&
-                g_cfg.extra["settings"].contains("runner") &&
-                g_cfg.extra["settings"]["runner"].is_string())
-                rEx2 = g_cfg.extra["settings"]["runner"].get<std::string>();
-        } catch (...) {
+        drawText(x, y, "ПРОВЕРКА ПЕРЕД ЗАПУСКОМ", C_DIM);
+        {
+            std::string s = std::to_string(nOk) + "/" + std::to_string(int(g_pf.checks.size()));
+            if (nErr) s += " · ошибок: " + std::to_string(nErr);
+            else if (nWarn) s += " · предупреждений: " + std::to_string(nWarn);
+            else s += " · всё готово";
+            drawText(x + 250, y, s, nErr ? C_ERR : (nWarn ? C_WARN : C_OK));
         }
-        bool runnerOk = !game::resolveRunner(g_cfg.gameDir, rEx2).empty();
-        bool dllOk = game::missingGameDlls(exeDirG).empty();
-        struct Check {
-            bool ok;
-            const char* t;
-        } checks[] = {{folderOk, "папка"},        {exeOk, "exe найден"},
-                      {rtOk, "рантаймы"},         {dataOk, "данные и лок"},
-                      {runnerOk || dllOk, "запуск готов"}};
+        if (button(x + 560, y - 5, 104, 24, "ПЕРЕВЕРИТЬ")) g_pfAt = 0;
+        if (anyFix && button(x + 674, y - 5, 104, 24, "ИСПРАВИТЬ")) {
+            std::string m;
+            bool okr = game::autoRepair(&m);
+            toast(okr ? "Авто-ремонт" : "Ремонт", m);
+            g_pfAt = 0;
+        }
+        if (button(x + 788, y - 5, 104, 24, "ОТЧЁТ")) {
+            std::string path = instanceDir() + "/otchet.txt";
+            if (writeFileText(path, game::systemReport(g_cfg)))
+                toast("Отчёт создан", path);
+            else
+                toast("Ошибка", "отчёт не записался");
+            g_pfAt = 0;
+        }
+        y += 26;
         float cx = x;
-        for (auto& c : checks) {
-            fillRect(cx, y + 3, 10, 10, c.ok ? C_OK : C_ERR);
-            drawText(cx + 18, y, c.t, c.ok ? C_TEXT : C_ERR);
-            cx += 190;
+        int i = 0;
+        for (auto& k : g_pf.checks) {
+            SDL_FColor dc = k.st == game::Check::Ok ? C_OK
+                            : k.st == game::Check::Warn ? C_WARN
+                                                        : C_ERR;
+            fillRect(cx, y + 4, 9, 9, dc);
+            drawText(cx + 15, y, k.title, k.st == game::Check::Ok ? C_TEXT : dc);
+            cx += 160;
+            if (++i % 6 == 0) {
+                cx = x;
+                y += 24;
+            }
         }
+        if (i % 6) y += 24;
+        if (!firstBad.empty()) {
+            drawText(x, y, "✗ " + firstBad, C_ERR);
+            y += 20;
+        }
+        y += 6;
     }
-    y += 42;
 
     // ——— журнал запуска ———
     drawText(x, y, "ЖУРНАЛ ЗАПУСКА", C_DIM);
     y += 22;
-    fillRect(x, y, 968, 132, C_PANEL);
-    auto tail = logTail(5);
+    fillRect(x, y, 968, 116, C_PANEL);
+    auto tail = logTail(4);
     float ly = y + 12;
     for (auto& [lv, msg] : tail) {
         SDL_FColor c = C_TEXT;
@@ -676,7 +735,7 @@ void screenGame() {
         drawText(x + 14, ly, msg, c);
         ly += 22;
     }
-    y += 148;
+    y += 132;
     drawText(x, y, "Данные: " + dataRoot(), C_DIM);
     drawText(x, y + 18, "Рантаймы: " + runtimesRoot(), C_DIM);
     drawText(x, y + 36, "Конфиг: " + configPath(), C_DIM);
