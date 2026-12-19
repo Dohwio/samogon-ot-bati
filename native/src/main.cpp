@@ -225,10 +225,15 @@ static int selftest(bool netTest) {
 }
 
 int main(int argc, char** argv) {
+#ifdef _WIN32
+    SetConsoleOutputCP(CP_UTF8); // русский текст в консоли без кракозябр
+    SetConsoleCP(CP_UTF8);
+#endif
     bool wantSelftest = false, wantSmoke = false, wantNet = false;
     for (int i = 1; i < argc; i++) {
         if (!std::strcmp(argv[i], "--selftest")) wantSelftest = true;
         else if (!std::strcmp(argv[i], "--smoke")) wantSmoke = true;
+        else if (!std::strcmp(argv[i], "--font-probe")) setEnvVar("SG_FONT_PROBE", "1");
         else if (!std::strcmp(argv[i], "--net-test")) wantNet = true;
         else if (!std::strcmp(argv[i], "--version")) {
             std::printf("samogon-ot-bati %s (C++/SDL3)\n", VER);

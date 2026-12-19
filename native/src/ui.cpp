@@ -171,6 +171,9 @@ float textWidth(const std::string& s, float scale = 1.f) {
 }
 
 void drawText(float x, float y, const std::string& s, const SDL_FColor& c, float scale = 1.f) {
+    if (!g_fontTex) return; // без шрифта не рисуем — иначе сплошные блоки
+    static int dbgDraw = 0;
+    if (getenv("SG_FONT_PROBE") == nullptr) dbgDraw = 0;
     // y — верх строки; базовая линия ≈ y + 13*scale
     float penX = x, penY = y + 13.0f * scale;
     auto cps = u8cps(s);
@@ -182,6 +185,9 @@ void drawText(float x, float y, const std::string& s, const SDL_FColor& c, float
         stbtt_aligned_quad q;
         float sx = penX, sy = penY;
         stbtt_GetBakedQuad(g_ch, ATLAS, ATLAS, idx, &penX, &penY, &q, 1);
+        if (getenv("SG_FONT_PROBE") != nullptr && dbgDraw++ < 12)
+            std::printf("dbg cp=U+%04X idx=%d q=(%.1f,%.1f)-(%.1f,%.1f) pen=(%.1f,%.1f) scale=%.2f\n",
+                        cp, idx, q.x0, q.y0, q.x1, q.y1, penX, penY, scale);
         if (scale != 1.f) {
             auto sc = [&](float px, float py) {
                 return SDL_FPoint{sx + (px - sx) * scale, sy + (py - sy) * scale};
@@ -191,15 +197,14 @@ void drawText(float x, float y, const std::string& s, const SDL_FColor& c, float
             // сдвигаем позицию карандаша с учётом масштаба
             penX = sx + (penX - sx) * scale;
             penY = sy + (penY - sy) * scale;
-            SDL_FPoint t0{q.x0 / ATLAS, q.y0 / ATLAS}, t1{q.x1 / ATLAS, q.y0 / ATLAS},
-                t2{q.x1 / ATLAS, q.y1 / ATLAS}, t3{q.x0 / ATLAS, q.y1 / ATLAS};
+            // UV берём из s/t (x/y — экранные координаты, не UV!)
+            SDL_FPoint t0{q.s0, q.t0}, t1{q.s1, q.t0}, t2{q.s1, q.t1}, t3{q.s0, q.t1};
             SDL_Vertex v[6] = {{p0, c, t0}, {p1, c, t1}, {p2, c, t2},
                                {p0, c, t0}, {p2, c, t2}, {p3, c, t3}};
             for (auto& vv : v) verts.push_back(vv);
         } else {
             SDL_FPoint p0{q.x0, q.y0}, p1{q.x1, q.y0}, p2{q.x1, q.y1}, p3{q.x0, q.y1};
-            SDL_FPoint t0{q.x0 / ATLAS, q.y0 / ATLAS}, t1{q.x1 / ATLAS, q.y0 / ATLAS},
-                t2{q.x1 / ATLAS, q.y1 / ATLAS}, t3{q.x0 / ATLAS, q.y1 / ATLAS};
+            SDL_FPoint t0{q.s0, q.t0}, t1{q.s1, q.t0}, t2{q.s1, q.t1}, t3{q.s0, q.t1};
             SDL_Vertex v[6] = {{p0, c, t0}, {p1, c, t1}, {p2, c, t2},
                                {p0, c, t0}, {p2, c, t2}, {p3, c, t3}};
             for (auto& vv : v) verts.push_back(vv);
@@ -871,6 +876,111 @@ bool initFont() {
 
 // ============ главный цикл ============
 
+// Пробник шрифта: рендер эталонных строк в BMP (SG_FONT_PROBE=1)
+static int fontProbe() {
+    int w = 0, h = 0;
+    SDL_GetRenderOutputSize(g_ren, &w, &h);
+    SDL_SetRenderDrawColor(g_ren, 10, 10, 14, 255);
+    SDL_RenderClear(g_ren);
+    drawText(24, 24, "SAMOGON", C_GOLD, 1.5f);
+    drawText(24, 52, "OT BATI", C_GOLD, 1.5f);
+    drawText(24, 82, "v2.0.0", C_DIM);
+    const char* tabs[] = {"ИГРА", "РАНТАЙМЫ", "НАСТРОЙКИ", "СОХРАНЕНИЯ", "ЖУРНАЛ"};
+    for (int i = 0; i < 5; i++) drawText(28, 130 + i * 52, tabs[i], C_GOLD, 1.05f);
+    drawText(24, 430, "ЗАПУСТИТЬ ИГРУ — настройки до мелочей", C_TEXT, 1.2f);
+    drawText(24, 470, "ЁёЙйЦцЩщЪъЫыЬь · № «ёлка»", C_TEXT, 1.0f);
+    drawText(24, 510, "Папка с игрой: Обзор... MFG 2x DLSS", C_DIM, 1.0f);
+
+    // диагностика
+    std::printf("width: SAMOGON(1.5)=%.1f  ЗАПУСТИТЬ(1.2)=%.1f  ЖУРНАЛ(1.05)=%.1f\n",
+                textWidth("SAMOGON", 1.5f), textWidth("ЗАПУСТИТЬ ИГРУ — настройки до мелочей", 1.2f),
+                textWidth("ЖУРНАЛ", 1.05f));
+    auto dump = [](const char* nm, uint32_t cp) {
+        int idx = int(cp) - FIRST_CP;
+        stbtt_bakedchar& c = g_ch[idx];
+        std::printf("  %-3s U+%04X idx=%d box=(%d,%d)-(%d,%d) adv=%.2f\n", nm, cp, idx, c.x0, c.y0,
+                    c.x1, c.y1, c.xadvance);
+    };
+    dump("S", 'S'); dump("A", 'A'); dump("M", 'M'); dump("G", 'G');
+    dump("I", 0x418); dump("ZH", 0x416); dump("ZL", 0x417); dump("yo", 0x451);
+
+    // свежая перепечка атласа в BMP для визуального контроля
+    {
+        std::string fp = exeDir() + "/DejaVuSans.ttf";
+        std::string fbytes;
+        if (readFileText(fp, &fbytes, nullptr)) {
+            std::vector<unsigned char> fbuf(fbytes.begin(), fbytes.end());
+            std::vector<unsigned char> at(size_t(ATLAS) * ATLAS, 0);
+            stbtt_BakeFontBitmap(fbuf.data(), 0, g_px, at.data(), ATLAS, ATLAS, FIRST_CP, N_CP, g_ch);
+            SDL_Surface* as = SDL_CreateSurface(ATLAS, ATLAS, SDL_PIXELFORMAT_RGBA32);
+            if (as) {
+                for (int y = 0; y < ATLAS; y++)
+                    for (int x = 0; x < ATLAS; x++) {
+                        unsigned char v = at[size_t(y) * ATLAS + x];
+                        Uint32* p = (Uint32*)((Uint8*)as->pixels + y * as->pitch) + x;
+                        *p = 0xFF000000u | (Uint32(v) << 16) | (Uint32(v) << 8) | v;
+                    }
+                SDL_SaveBMP(as, "fontatlas.bmp");
+                SDL_DestroySurface(as);
+                std::printf("атлас перепечён: fontatlas.bmp\n");
+            }
+        }
+    }
+
+    SDL_Surface* s = SDL_RenderReadPixels(g_ren, nullptr);
+    if (!s) {
+        std::fprintf(stderr, "readpixels: %s\n", SDL_GetError());
+        return 2;
+    }
+    const char* out = "fontprobe.bmp";
+    if (SDL_SaveBMP(s, out) != 0) std::fprintf(stderr, "save bmp: %s\n", SDL_GetError());
+    std::printf("probe сохранён: %s (%dx%d)\n", out, s->w, s->h);
+    SDL_DestroySurface(s);
+
+    // ручные квады: глиф 'S' по UV из g_ch + угол атласа (0,0)-(0.05,0.05)
+    {
+        SDL_SetRenderDrawColor(g_ren, 0, 0, 0, 255);
+        SDL_RenderClear(g_ren);
+        SDL_FColor white{1, 1, 1, 1};
+        auto quad = [&](float X, float Y, float W2, float H2, float u0, float v0, float u1,
+                        float v1) {
+            SDL_Vertex a[6] = {
+                {{X, Y}, white, {u0, v0}},
+                {{X + W2, Y}, white, {u1, v0}},
+                {{X + W2, Y + H2}, white, {u1, v1}},
+                {{X, Y}, white, {u0, v0}},
+                {{X + W2, Y + H2}, white, {u1, v1}},
+                {{X, Y + H2}, white, {u0, v1}},
+            };
+            if (!SDL_RenderGeometry(g_ren, g_fontTex, a, 6, nullptr, 0))
+                std::fprintf(stderr, "geom: %s\n", SDL_GetError());
+        };
+        stbtt_bakedchar& cs = g_ch[int('S') - FIRST_CP];
+        quad(200, 600, 60, 90, cs.x0 / float(ATLAS), cs.y0 / float(ATLAS), cs.x1 / float(ATLAS),
+             cs.y1 / float(ATLAS));
+        quad(320, 600, 60, 90, 0.f, 0.f, 0.05f, 0.05f); // угол: "!" и соседи
+        SDL_Surface* m = SDL_RenderReadPixels(g_ren, nullptr);
+        if (m) {
+            SDL_SaveBMP(m, "manualquad.bmp");
+            std::printf("ручные квады: manualquad.bmp\n");
+            SDL_DestroySurface(m);
+        }
+    }
+
+    // содержимое самой текстуры шрифта
+    SDL_SetRenderDrawColor(g_ren, 0, 0, 0, 255);
+    SDL_RenderClear(g_ren);
+    if (SDL_RenderTexture(g_ren, g_fontTex, nullptr, nullptr) != 0)
+        std::fprintf(stderr, "render texture: %s\n", SDL_GetError());
+    SDL_Surface* t = SDL_RenderReadPixels(g_ren, nullptr);
+    if (t) {
+        if (SDL_SaveBMP(t, "fonttex.bmp") != 0) std::fprintf(stderr, "save tex: %s\n", SDL_GetError());
+        std::printf("текстура шрифта: fonttex.bmp (%dx%d)\n", t->w, t->h);
+        SDL_DestroySurface(t);
+    }
+    return 0;
+}
+
 void pumpEvents(bool* quit) {
     g_click = false;
     g_clickRaw = false;
@@ -953,6 +1063,7 @@ int run() {
         // без шрифта работаем всё равно — но это почти наверняка ошибка дистрибутива
         logLine(LogLevel::Err, "UI работает без шрифта — текст не отобразится");
     }
+    if (getenv("SG_FONT_PROBE") != nullptr) return fontProbe();
 
     g_cfg = cfgLoad();
     if (!g_cfg.extra.contains("settings")) {
