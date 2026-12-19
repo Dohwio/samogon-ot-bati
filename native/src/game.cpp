@@ -6,6 +6,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <fstream>
 #include <map>
 #include <mutex>
 #include <set>
@@ -463,6 +464,35 @@ ProcHealth inspectProc(int64_t pid, const std::string& target, const std::string
     return h;
 }
 
+// показать/на передний план окно чужого процесса (при подхвате юзер должен его УВИДЕТЬ)
+void revealWindow(int64_t pid) {
+#ifdef _WIN32
+    struct S {
+        DWORD pid;
+        HWND found;
+    } s{(DWORD)pid, nullptr};
+    EnumWindows(
+        [](HWND w, LPARAM lp) -> BOOL {
+            auto* sc = (S*)lp;
+            DWORD p = 0;
+            GetWindowThreadProcessId(w, &p);
+            if (p != sc->pid || !IsWindowVisible(w)) return TRUE;
+            wchar_t cls[64] = L"";
+            GetClassNameW(w, cls, 64);
+            if (wcscmp(cls, L"#32770") == 0) return TRUE;
+            sc->found = w;
+            return FALSE;
+        },
+        (LPARAM)&s);
+    if (s.found) {
+        ShowWindow(s.found, IsIconic(s.found) ? SW_RESTORE : SW_SHOW);
+        SetForegroundWindow(s.found);
+    }
+#else
+    (void)pid;
+#endif
+}
+
 bool launch(std::string* err) {
     Config c = cfgLoad();
     if (c.gameDir.empty()) {
@@ -530,8 +560,21 @@ bool launch(std::string* err) {
             g_pid = otherPid;
             g_exe = exeName;
             g_hadExit = false;
+            // диагностика в launch.log — при подхвате лог больше НИКОГДА не пустой
+            {
+                std::ofstream lf(instanceDir() + "/launch.log", std::ios::app);
+                lf << "[attach] pid=" << otherPid << " window=" << (h.hasWindow ? "yes" : "no")
+                   << " age_ms=" << h.ageMs << " exe=" << exeName << "\n";
+            }
+            revealWindow(otherPid); // юзер ДОЛЖЕН увидеть окно — покажу/выведу вперёд
+#ifdef _WIN32
+            if (HANDLE hp = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE,
+                                        (DWORD)otherPid)) {
+                std::thread([hp]() { watchLoop(hp); }).detach(); // код выхода — в журнале
+            }
+#endif
             logLine(LogLevel::Ok, exeName + " уже запущен (pid " + std::to_string(otherPid) +
-                                      (h.hasWindow ? ") — подхватил: окно есть"
+                                      (h.hasWindow ? ") — подхватил: окно есть, показал"
                                                    : ") — подхватил: процесс молодой, окно ещё нет"));
             return true;
         }
