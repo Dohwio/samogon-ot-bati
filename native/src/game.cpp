@@ -296,10 +296,13 @@ int fetchGameDlls(const std::string& dir, std::vector<std::string>* copied, std:
 // ---------- раннер-слой (VODKA = форк larp; victory в пакете — та же семья) ----------
 std::string resolveRunner(const std::string& gameDir, const std::string& explicitPath) {
     if (!explicitPath.empty() && fileExists(explicitPath)) return explicitPath;
+    //2) свой слой (ставится лаунчером в runtimes/runner) — самостоятельный путь
+    std::string ours = runtimesRoot() + "/runner/vodka.exe";
+    if (fileExists(ours)) return ours;
     if (gameDir.empty()) return "";
     std::error_code ec;
     fs::path pkg = strToPath(gameDir).lexically_normal().parent_path();
-    //1) пакет: <pkg>/Launcher/*.exe — victory-3d-rtx-pareto-residency.exe
+    //3) пакет: <pkg>/Launcher/*.exe — victory-3d-rtx-pareto-residency.exe
     if (!pkg.empty() && dirExists(pathToStr(pkg))) {
         for (auto& e : fs::directory_iterator(pkg, ec)) {
             if (!e.is_directory(ec)) continue;
@@ -315,7 +318,7 @@ std::string resolveRunner(const std::string& gameDir, const std::string& explici
             if (!best.empty()) return best;
         }
     }
-    //2) vodka.exe: рядом с игрой и в штатных местах установки
+    //4) установленный vodka.exe: рядом с игрой и в штатных местах установки
     std::vector<std::string> cands;
     if (!pkg.empty()) {
         cands.push_back(pathToStr(pkg / "vodka.exe"));

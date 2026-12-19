@@ -27,6 +27,10 @@ const char* kSdlZip =
 const char* kFsrZip =
     "https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/releases/download/v2.0.0/"
     "FidelityFX-SDK-v2.0.0.zip";
+// Слой VODKA (GPLv3, skuza) — самостоятельность лаунчера: официальный релиз, пин sha256
+const char* kVodkaZip =
+    "https://github.com/skuza-oss/vodka/releases/download/v0.8.1/vodka-win64.zip";
+const char* kVodkaSha = "e12bd35aa927ef22825e6ae130b85f83de66baf06bf6e869c755f0d3662de040";
 
 std::string rtDir(const std::string& id) { return runtimesRoot() + "/" + id; }
 
@@ -43,7 +47,7 @@ bool readAllBytes(const std::string& p, std::vector<char>* out, std::string* err
 
 bool zipExtractWanted(const std::vector<char>& zipBytes, const std::vector<std::string>& wantAnyOf,
                       bool wantPrefix, const std::string& dstDir,
-                      std::vector<std::string>* saved, std::string* err) {
+                      std::vector<std::string>* saved, std::string* err, bool keepPath = false) {
     mz_zip_archive zip{};
     if (!mz_zip_reader_init_mem(&zip, zipBytes.data(), zipBytes.size(), 0)) {
         if (err) *err = "архив не читается";
@@ -62,6 +66,8 @@ bool zipExtractWanted(const std::vector<char>& zipBytes, const std::vector<std::
         if (wantPrefix) {
             std::string lb = toLower(base);
             match = lb.rfind("sl", 0) == 0 && lb.size() > 3;
+        } else if (keepPath && wantAnyOf.empty()) {
+            match = true; // весь архив с подпапками (слой VODKA целиком)
         } else {
             for (auto& w : wantAnyOf)
                 if (iequals(base, w)) match = true;
@@ -70,9 +76,15 @@ bool zipExtractWanted(const std::vector<char>& zipBytes, const std::vector<std::
         size_t sz = 0;
         void* data = mz_zip_reader_extract_to_heap(&zip, i, &sz, 0);
         if (!data) continue;
-        bool ok = writeFileText(dstDir + "/" + base, std::string((char*)data, sz), err);
+        std::string rel = keepPath ? name : base;
+        for (auto& c : rel)
+            if (c == '\\') c = '/';
+        std::string out = dstDir + "/" + rel;
+        if (rel.find('/') != std::string::npos)
+            mkDir(pathToStr(strToPath(out).parent_path())); // подпапки архива
+        bool ok = writeFileText(out, std::string((char*)data, sz), err);
         mz_free(data);
-        if (ok) saved->push_back(base);
+        if (ok) saved->push_back(rel);
     }
     mz_zip_reader_end(&zip);
     return true;
@@ -237,6 +249,52 @@ bool zipReleaseInstall(const char* url, const std::vector<std::string>& want,
     return true;
 }
 
+// ---------- Слой VODKA: самостоятельность лаунчера ----------
+// Официальный релиз GPLv3 (skuza): vodka.exe + shader-replace + LICENSE, пин SHA-256.
+// Agility SDK — рядом с vodka.exe (требование слоя).
+bool runnerInstall(const std::string& dir, net::Progress* pb, std::string* err,
+                   std::vector<std::string>* saved) {
+    if (!installed("agility", nullptr, nullptr)) {
+        std::vector<std::string> ag;
+        std::string aerr;
+        if (pb) (*pb)(1, "Agility SDK — подготовка");
+        if (!install("agility", pb, &aerr, &ag)) {
+            if (err) *err = "Agility SDK: " + aerr;
+            return false;
+        }
+    }
+    if (pb) (*pb)(2, "загрузка слоя VODKA (25 МБ)");
+    std::string tmp = dir + "/.vodka.zip";
+    mkDir(dir);
+    if (!net::download(kVodkaZip, tmp, pb, err)) {
+        std::remove(tmp.c_str());
+        return false;
+    }
+    if (pb) (*pb)(88, "проверка sha256");
+    std::string h = sha256File(tmp, err);
+    if (h != kVodkaSha) {
+        std::remove(tmp.c_str());
+        if (err) *err = "sha256 слоя не совпал — защита от подмены";
+        return false;
+    }
+    std::vector<char> bytes;
+    if (!readAllBytes(tmp, &bytes, err)) {
+        std::remove(tmp.c_str());
+        return false;
+    }
+    std::remove(tmp.c_str());
+    if (pb) (*pb)(92, "распаковка");
+    if (!zipExtractWanted(bytes, {}, false, dir, saved, err, /*keepPath=*/true)) return false;
+    if (!fileExists(dir + "/vodka.exe")) {
+        if (err) *err = "в архиве нет vodka.exe";
+        return false;
+    }
+    for (auto& f : listDirFiles(rtDir("agility")))
+        copyFileTo(rtDir("agility") + "/" + f, dir + "/" + f, nullptr);
+    if (pb) (*pb)(100, "готово");
+    return true;
+}
+
 } // namespace
 
 std::vector<Info> list() {
@@ -248,6 +306,7 @@ std::vector<Info> list() {
         {"dstorage", "DirectStorage", "NuGet, последняя стабильная"},
         {"fsr", "AMD FidelityFX FSR 3", "SDK v2.0.0, signed bin"},
         {"sdl", "SDL3", "GitHub 3.4.22"},
+        {"runner", "Слой VODKA (запуск игры)", "v0.8.1 · GPLv3 skuza · sha256"},
     };
 }
 
@@ -282,6 +341,7 @@ bool install(const std::string& id, net::Progress* pb, std::string* err,
             {"amd_fidelityfx_upscaler_dx12.dll", "amd_fidelityfx_framegeneration_dx12.dll",
              "amd_fidelityfx_loader_dx12.dll"},
             dir, pb, err, files);
+    if (id == "runner") return runnerInstall(dir, pb, err, files);
     if (err) *err = "неизвестный рантайм: " + id;
     return false;
 }

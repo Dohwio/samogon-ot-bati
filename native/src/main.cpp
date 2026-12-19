@@ -188,6 +188,27 @@ static int selftest(bool netTest) {
         CHECK(game::resolveRunner(pkg2 + "/Game", "").empty(), "resolveRunner: без слоя — пусто");
     }
 
+    // 6г. самостоятельность: свой слой в runtimes/runner важнее пакетного Launcher
+    {
+        std::error_code ec;
+        std::string pkg = instanceDir() + "/t_own";
+        fs::remove_all(strToPath(pkg), ec);
+        mkDir(pkg + "/Game");
+        mkDir(pkg + "/Launcher");
+        writeFileText(pkg + "/Launcher/victory-x.exe", "MZ fake", nullptr);
+        mkDir(runtimesRoot() + "/runner");
+        writeFileText(runtimesRoot() + "/runner/vodka.exe", "MZ fake", nullptr);
+        std::string r = game::resolveRunner(pkg + "/Game", "");
+        CHECK(r == runtimesRoot() + "/runner/vodka.exe",
+              "resolveRunner: свой слой важнее пакетного");
+        CHECK(rt::installed("runner", nullptr, nullptr), "installed(runner): свой слой виден");
+        fs::remove_all(strToPath(runtimesRoot() + "/runner"), ec);
+        r = game::resolveRunner(pkg + "/Game", "");
+        CHECK(r.find("victory") != std::string::npos,
+              "resolveRunner: без своего слоя — пакетный");
+        CHECK(!rt::installed("runner", nullptr, nullptr), "installed(runner): после чистки пусто");
+    }
+
     // 7. дефолт профиля 3050
     {
         auto s = defaultSettings3050();
@@ -272,6 +293,21 @@ static int selftest(bool netTest) {
         sha = trim(sha);
         CHECK(ok && sha.size() == 64 && sha.find("858ccff9") == 0,
               "NGX sha256 sidecar DLSS совпадает");
+
+        // Слой VODKA: полный цикл (Agility + 25 МБ + sha256 + распаковка) — самостоятельность
+        {
+            std::error_code ec2;
+            fs::remove_all(strToPath(runtimesRoot() + "/runner"), ec2);
+            std::string ierr;
+            std::vector<std::string> ifiles;
+            net::Progress pb2 = [](int, const std::string&) {};
+            ok = rt::install("runner", &pb2, &ierr, &ifiles);
+            CHECK(ok && fileExists(runtimesRoot() + "/runner/vodka.exe"),
+                  "runner: слой VODKA скачан и распакован");
+            CHECK(rt::installed("runner", nullptr, nullptr), "runner: installed() видит слой");
+            CHECK(fileExists(runtimesRoot() + "/runner/LICENSE"), "runner: GPLv3 LICENSE рядом");
+            fs::remove_all(strToPath(runtimesRoot() + "/runner"), ec2);
+        }
     }
 
     std::printf("=== SELFTEST: %s (%d провалов) ===\n", g_fail ? "ЕСТЬ ПРОБЛЕМЫ" : "ВСЁ ОК",

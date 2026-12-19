@@ -105,10 +105,12 @@ struct RtUi {
     std::vector<std::string> files;
     std::atomic<bool> busy{false};
 };
-RtUi g_rt[7];
+RtUi g_rt[8]; // agility, dlss, dlssg, streamline, dstorage, fsr, sdl, runner
 std::atomic<int> g_rtActive{-1};
 std::atomic<bool> g_rtAll{false};
 std::thread g_rtThread;
+bool g_pendingLaunch = false; // слой качается — запуск сразу после готовности
+void rtInstallOne(int i, bool alsoNext); // определение ниже (РАНТАЙМЫ)
 
 // настройки (in-memory)
 Config g_cfg;
@@ -411,7 +413,7 @@ void screenGame() {
         fillRect(x + 16, sy + 3, 10, 10, C_OK);
         drawText(x + 34, sy, "exe найден: ", C_DIM);
         drawText(x + 34 + textWidth("exe найден: "), sy, target, C_OK);
-        // через что пойдёт запуск: слой-раннер (как в VODKA) или напрямую
+        // через что пойдёт запуск: свой слой VODKA (качается сам) / явный / пакетный фолбэк
         std::string rEx;
         try {
             if (g_cfg.extra.contains("settings") && g_cfg.extra["settings"].is_object() &&
@@ -421,11 +423,19 @@ void screenGame() {
         } catch (...) {
         }
         std::string runner = game::resolveRunner(g_cfg.gameDir, rEx);
-        fillRect(x + 16, sy + 25, 10, 10, runner.empty() ? C_ACC : C_OK);
+        bool ourRt = rt::installed("runner", nullptr, nullptr);
+        bool have = !rEx.empty() || ourRt;
+        std::string lbl;
+        SDL_FColor lc = C_WARN;
+        if (have) {
+            lbl = game::runnerLabel(runner);
+            lc = C_OK;
+        } else {
+            lbl = "слой VODKA — скачается при запуске (25 МБ)";
+        }
+        fillRect(x + 16, sy + 25, 10, 10, have ? C_OK : C_ACC);
         drawText(x + 34, sy + 22, "запуск через: ", C_DIM);
-        drawText(x + 34 + textWidth("запуск через: "), sy + 22,
-                 runner.empty() ? "напрямую (exe — нужны dll рядом)" : game::runnerLabel(runner),
-                 runner.empty() ? C_WARN : C_OK);
+        drawText(x + 34 + textWidth("запуск через: "), sy + 22, lbl, lc);
     } else if (!g_cfg.gameDir.empty()) {
         fillRect(x + 16, sy + 3, 10, 10, C_ERR);
         drawText(x + 34, sy, perr, C_ERR);
@@ -493,20 +503,56 @@ void screenGame() {
             game::stop();
             logLine(LogLevel::Warn, "остановка по кнопке пользователя");
         } else {
-            // конфиг на диск ДО запуска — launch() читает конфиг с диска;
-            // dll-фолбэк и выбор раннера — внутри game::launch
+            // конфиг на диск ДО запуска — launch() читает конфиг с диска
             std::string serr;
             if (!cfgSave(g_cfg, &serr))
                 logLine(LogLevel::Warn, "автосейв перед запуском: " + serr);
             g_dirty = false;
-            std::string err;
-            if (!game::launch(&err)) {
-                g_launchErr = err;
-                logLine(LogLevel::Err, "запуск: " + err);
-                toast("Запуск прерван", err);
+            auto doLaunch = []() {
+                std::string err;
+                if (!game::launch(&err)) {
+                    g_launchErr = err;
+                    logLine(LogLevel::Err, "запуск: " + err);
+                    toast("Запуск прерван", err);
+                } else {
+                    g_launchErr.clear();
+                    toast("Запуск", "пошёл — батя смотрит");
+                }
+            };
+            // САМОСТОЯТЕЛЬНОСТЬ: своего слоя нет — качаем свой VODKA, запуск сразу после
+            std::string rEx;
+            try {
+                if (g_cfg.extra.contains("settings") && g_cfg.extra["settings"].is_object() &&
+                    g_cfg.extra["settings"].contains("runner") &&
+                    g_cfg.extra["settings"]["runner"].is_string())
+                    rEx = g_cfg.extra["settings"]["runner"].get<std::string>();
+            } catch (...) {
+            }
+            bool explicitRt = !rEx.empty() && fileExists(rEx);
+            bool ourRt = rt::installed("runner", nullptr, nullptr);
+            if (!explicitRt && !ourRt) {
+                int rIdx = -1;
+                auto lst = rt::list();
+                for (int i = 0; i < int(lst.size()); i++)
+                    if (lst[i].id == "runner") rIdx = i;
+                if (rIdx >= 0) {
+                    if (g_rtActive.load() >= 0 || g_rtAll.load()) {
+                        g_pendingLaunch = true;
+                        toast("Слой ещё качается", "запуск сразу после готовности");
+                    } else {
+                        if (g_rtThread.joinable()) g_rtThread.detach();
+                        g_rtActive = rIdx; // до старта потока — поллинг не сорвётся
+                        g_pendingLaunch = true;
+                        g_rtThread = std::thread([rIdx] { rtInstallOne(rIdx, false); });
+                        logLine(LogLevel::Info,
+                                "слоя нет — качаю свой слой VODKA (25 МБ, GPLv3 skuza)");
+                        toast("Слой VODKA", "качаю — запущу сразу после готовности");
+                    }
+                } else {
+                    doLaunch(); // индекс не найден — обычный путь с фолбэками
+                }
             } else {
-                g_launchErr.clear();
-                toast("Запуск", "пошёл — батя смотрит");
+                doLaunch();
             }
         }
     }         // кнопка
@@ -1318,6 +1364,23 @@ int run() {
         }
         pumpEvents(&quit);
 
+        // отложенный запуск: слой докачался — стартуем сразу (флоу не обрывается)
+        if (g_pendingLaunch && !g_rtAll.load() && g_rtActive.load() < 0) {
+            g_pendingLaunch = false;
+            bool ok = rt::installed("runner", nullptr, nullptr);
+            if (!ok)
+                logLine(LogLevel::Warn, "слой не скачался — пробую фолбэки (пакет/напрямую)");
+            std::string err;
+            if (!game::launch(&err)) {
+                g_launchErr = err;
+                logLine(LogLevel::Err, "запуск: " + err);
+                toast("Запуск прерван", err);
+            } else {
+                g_launchErr.clear();
+                toast("Запуск", ok ? "слой готов — пошёл" : "пошёл — батя смотрит");
+            }
+        }
+
         // колесо над журналом
         if (g_tab == 5 && g_wheel != 0 && g_mx > SIDEBAR) {
             g_logScroll -= g_wheel * 40;
@@ -1335,7 +1398,7 @@ int run() {
         drawText(24, 82, "v" + std::string(VERSION), C_DIM);
 
         const char* tabs[] = {"ИГРА", "РАНТАЙМЫ", "СОХРАНЕНИЯ", "МОДЫ", "НАСТРОЙКИ", "ЖУРНАЛ"};
-        for (int i = 0; i < 5; i++) {
+        for (int i = 0; i < 6; i++) {
             float ty = 130 + i * 52;
             bool sel = g_tab == i;
             if (sel) fillRect(0, ty, 4, 48, C_GOLD);
