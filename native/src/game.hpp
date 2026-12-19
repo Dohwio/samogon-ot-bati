@@ -16,6 +16,11 @@ std::vector<std::string> missingGameDlls(const std::string& dir);
 // возвращает число скопированных, err — что так и не нашлось
 int fetchGameDlls(const std::string& dir, std::vector<std::string>* copied, std::string* err);
 
+// ---------- раннер-слой: запуск «как в водке» (victory из пакета / vodka.exe) ----------
+// "" — слоя нет, игра пойдёт напрямую (тогда нужны dll рядом с exe)
+std::string resolveRunner(const std::string& gameDir, const std::string& explicitPath);
+std::string runnerLabel(const std::string& runner); // подпись для UI: VODKA / Victory (пакет) / ...
+
 // готовит конфиг+рантаймы и запускает; на отказ — err
 bool launch(std::string* err);
 void stop();

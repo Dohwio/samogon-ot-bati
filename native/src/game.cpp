@@ -190,10 +190,9 @@ void stop() {
     if (!g_running.load()) return;
     int64_t pid = g_pid.load();
 #ifdef _WIN32
-    if (g_owned.load() && g_proc) {
-        TerminateProcess(g_proc, 0); // watchLoop закроет хэндл и вычистит состояние
-    } else if (pid > 0) {
-        std::string cmd = "taskkill /PID " + std::to_string(pid) + " /T /F";
+    auto killTree = [](int64_t p) {
+        if (p <= 0) return;
+        std::string cmd = "taskkill /PID " + std::to_string(p) + " /T /F";
         STARTUPINFOW siw{};
         PROCESS_INFORMATION pi{};
         std::wstring wcmd = wideFromUtf8(cmd);
@@ -203,6 +202,14 @@ void stop() {
             CloseHandle(pi.hProcess);
             CloseHandle(pi.hThread);
         }
+    };
+    if (g_owned.load() && g_proc) {
+        TerminateProcess(g_proc, 0); // watchLoop закроет хэндл и вычистит состояние (код 0)
+        // раннер мог держать игру отдельным процессом — добиваем дерево по имени exe
+        int64_t gp = 0;
+        if (!g_exe.empty() && findProcessByName(g_exe, &gp) && gp != pid) killTree(gp);
+    } else if (pid > 0) {
+        killTree(pid);
         g_running = false;
         g_pid = 0;
     }
@@ -286,6 +293,58 @@ int fetchGameDlls(const std::string& dir, std::vector<std::string>* copied, std:
     return n;
 }
 
+// ---------- раннер-слой (VODKA = форк larp; victory в пакете — та же семья) ----------
+std::string resolveRunner(const std::string& gameDir, const std::string& explicitPath) {
+    if (!explicitPath.empty() && fileExists(explicitPath)) return explicitPath;
+    if (gameDir.empty()) return "";
+    std::error_code ec;
+    fs::path pkg = strToPath(gameDir).lexically_normal().parent_path();
+    //1) пакет: <pkg>/Launcher/*.exe — victory-3d-rtx-pareto-residency.exe
+    if (!pkg.empty() && dirExists(pathToStr(pkg))) {
+        for (auto& e : fs::directory_iterator(pkg, ec)) {
+            if (!e.is_directory(ec)) continue;
+            if (!iequals(pathToStr(e.path().filename()), "launcher")) continue;
+            std::string best;
+            for (auto& f : fs::directory_iterator(e.path(), ec)) {
+                if (!f.is_regular_file(ec)) continue;
+                std::string n = pathToStr(f.path().filename());
+                if (n.size() < 5 || toLower(n.substr(n.size() - 4)) != ".exe") continue;
+                if (toLower(n).find("victory") != std::string::npos) return pathToStr(f.path());
+                if (best.empty()) best = pathToStr(f.path());
+            }
+            if (!best.empty()) return best;
+        }
+    }
+    //2) vodka.exe: рядом с игрой и в штатных местах установки
+    std::vector<std::string> cands;
+    if (!pkg.empty()) {
+        cands.push_back(pathToStr(pkg / "vodka.exe"));
+        cands.push_back(pathToStr(pkg / "VODKA" / "vodka.exe"));
+    }
+    cands.push_back(gameDir + "/vodka.exe");
+#ifdef _WIN32
+    const wchar_t* la = _wgetenv(L"LOCALAPPDATA");
+    if (la) {
+        std::string root = utf8FromWide(la);
+        cands.push_back(root + "/Programs/VODKA/vodka.exe");
+        cands.push_back(root + "/VODKA/vodka.exe");
+    }
+    cands.push_back("C:/Program Files/VODKA/vodka.exe");
+    cands.push_back("C:/VODKA/vodka.exe");
+#endif
+    for (auto& c : cands)
+        if (fileExists(c)) return c;
+    return "";
+}
+
+std::string runnerLabel(const std::string& runner) {
+    if (runner.empty()) return "напрямую (exe)";
+    std::string low = toLower(pathToStr(strToPath(runner).filename()));
+    if (low.find("vodka") != std::string::npos) return "VODKA";
+    if (low.find("victory") != std::string::npos) return "Victory (пакет)";
+    return pathToStr(strToPath(runner).filename());
+}
+
 bool launch(std::string* err) {
     Config c = cfgLoad();
     if (c.gameDir.empty()) {
@@ -307,6 +366,16 @@ bool launch(std::string* err) {
         }
     }
 
+    // 0) раннер-слой «как в водке»: victory из пакета / vodka.exe ("" — напрямую)
+    std::string runnerPath;
+    try {
+        if (c.extra.contains("settings") && c.extra["settings"].is_object() &&
+            c.extra["settings"].contains("runner") && c.extra["settings"]["runner"].is_string())
+            runnerPath = c.extra["settings"]["runner"].get<std::string>();
+    } catch (...) {
+    }
+    std::string runner = resolveRunner(c.gameDir, runnerPath);
+
     // 1) конфиг для игры: рядом с exe (рабочая папка) + наш master в instance/
     nlohmann::json j;
     j["gameDir"] = c.gameDir;
@@ -326,10 +395,13 @@ bool launch(std::string* err) {
         if (n > 0) logLine(LogLevel::Info, msg);
     }
 
-    // 3) если уже крутится процесс с этим exe — приаттачиваемся (авто-восстановление)
+    // 3) если уже крутится процесс с этим exe (или с раннером) — приаттачиваемся
     std::string exeName = pathToStr(strToPath(target).filename());
     int64_t otherPid = 0;
-    if (findProcessByName(exeName, &otherPid)) {
+    bool att = findProcessByName(exeName, &otherPid);
+    if (!att && !runner.empty())
+        att = findProcessByName(pathToStr(strToPath(runner).filename()), &otherPid);
+    if (att) {
         std::lock_guard<std::mutex> lk(g_mu);
         g_running = true;
         g_owned = false;
@@ -341,40 +413,87 @@ bool launch(std::string* err) {
         return true;
     }
 
+    // 3б) запуск напрямую — Xbox-dll обязаны быть рядом с exe (раннер их не требует)
+    if (runner.empty()) {
+        std::string exeDir = pathToStr(strToPath(target).parent_path());
+        auto miss = missingGameDlls(exeDir);
+        if (!miss.empty()) {
+            std::vector<std::string> got;
+            std::string ferr;
+            int n = fetchGameDlls(exeDir, &got, &ferr);
+            if (n > 0) {
+                std::string j;
+                for (auto& gn : got) j += (j.empty() ? "" : ", ") + gn;
+                logLine(LogLevel::Ok, "подтянул dll из пакета: " + j);
+            }
+            miss = missingGameDlls(exeDir);
+            if (!miss.empty()) {
+                std::string j;
+                for (auto& m : miss) j += (j.empty() ? "" : ", ") + m;
+                if (err)
+                    *err = "нет dll: " + j + " — положи их рядом с exe (папка пакета игры)";
+                return false;
+            }
+        }
+    }
+
     // 4) запуск
     // завершаем наблюдение за прошлым процессом ДО захвата мьютекса (иначе join под локом — deadlock)
     if (g_watch.joinable()) g_watch.join();
 #ifdef _WIN32
-    std::wstring wdir = wideFromUtf8(c.gameDir);
-    std::wstring wtarget = wideFromUtf8(target);
+    std::wstring wcmd;
+    std::wstring wdir;
+    if (!runner.empty()) {
+        // CLI как у VODKA: <runner> run "<exe>" --execute --console series-s
+        wcmd = L"\"" + wideFromUtf8(runner) + L"\" run \"" + wideFromUtf8(target) +
+               L"\" --execute --console series-s";
+        wdir = wideFromUtf8(pathToStr(strToPath(runner).parent_path()));
+        // env слоя — наши рантаймы (VODKA просит выставить руками, у нас автоматом)
+        auto setP = [](const wchar_t* k, const std::string& p) {
+            if (!p.empty() && dirExists(p)) SetEnvironmentVariableW(k, wideFromUtf8(p).c_str());
+        };
+        setP(L"LARP_DLSS_PATH", runtimesRoot() + "/dlss");
+        setP(L"LARP_STREAMLINE_DIR", runtimesRoot() + "/streamline");
+        setP(L"LARP_FSR_PATH", runtimesRoot() + "/fsr");
+        std::string mfg = runtimesRoot() + "/mfg/MFGUnlocker.dll";
+        if (fileExists(mfg))
+            SetEnvironmentVariableW(L"LARP_MFG_UNLOCKER", wideFromUtf8(mfg).c_str());
+        logLine(LogLevel::Info, "раннер: " + runner + " (" + runnerLabel(runner) + ")");
+    } else {
+        wcmd = L"\"" + wideFromUtf8(target) + L"\"";
+        wdir = wideFromUtf8(c.gameDir);
+    }
+    logLine(LogLevel::Info, "команда: " + utf8FromWide(wcmd.c_str()));
     STARTUPINFOW si{};
     si.cb = sizeof(si);
     PROCESS_INFORMATION pi{};
-    std::wstring cmd = L"\"" + wtarget + L"\"";
-    BOOL ok = CreateProcessW(wtarget.c_str(), cmd.data(), nullptr, nullptr, FALSE,
-                             DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP, nullptr,
-                             wdir.c_str(), &si, &pi);
+    BOOL ok = CreateProcessW(nullptr, wcmd.data(), nullptr, nullptr, FALSE,
+                             DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP, nullptr, wdir.c_str(),
+                             &si, &pi);
     if (!ok) {
         if (err)
-            *err = "CreateProcess failed (" + std::to_string(GetLastError()) + ") для " + target;
+            *err = "CreateProcess failed (" + std::to_string(GetLastError()) + ") для " +
+                   (runner.empty() ? target : runner);
         return false;
     }
     CloseHandle(pi.hThread);
-    {
-        std::lock_guard<std::mutex> lk(g_mu);
-        g_proc = pi.hProcess;
-        g_running = true;
-        g_owned = true;
-        g_pid = int64_t(pi.dwProcessId);
-        g_exe = exeName;
-        g_hadExit = false;
-        g_watch = std::thread(watchLoop, pi.hProcess);
-    }
+    SetPriorityClass(pi.hProcess, HIGH_PRIORITY_CLASS); // кадры не дёргаются из-за фона
 #else
+    std::string cwd = runner.empty() ? c.gameDir : pathToStr(strToPath(runner).parent_path());
     pid_t child = fork();
     if (child == 0) {
-        if (chdir(c.gameDir.c_str()) != 0) _exit(127);
-        execl(target.c_str(), target.c_str(), (char*)nullptr);
+        if (chdir(cwd.c_str()) != 0) _exit(127);
+        auto setP = [](const char* k, const std::string& p) {
+            if (!p.empty() && dirExists(p)) setenv(k, p.c_str(), 0);
+        };
+        setP("LARP_DLSS_PATH", runtimesRoot() + "/dlss");
+        setP("LARP_STREAMLINE_DIR", runtimesRoot() + "/streamline");
+        setP("LARP_FSR_PATH", runtimesRoot() + "/fsr");
+        if (!runner.empty())
+            execl(runner.c_str(), runner.c_str(), "run", target.c_str(), "--execute", "--console",
+                  "series-s", (char*)nullptr);
+        else
+            execl(target.c_str(), target.c_str(), (char*)nullptr);
         _exit(127);
     }
     if (child < 0) {
@@ -392,7 +511,7 @@ bool launch(std::string* err) {
         g_watch = std::thread(watchLoop, child);
     }
 #endif
-    logLine(LogLevel::Ok, "запущен: " + target);
+    logLine(LogLevel::Ok, "запущен: " + (runner.empty() ? target : runner));
     return true;
 }
 

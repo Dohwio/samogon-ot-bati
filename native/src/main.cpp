@@ -164,6 +164,30 @@ static int selftest(bool netTest) {
         CHECK(miss.size() == 6, "missingGameDlls считает по одной");
     }
 
+    // 6в. раннер-слой: пакетный Launcher / явный путь / пусто
+    {
+        std::string pkg = instanceDir() + "/t_run";
+        std::error_code ec;
+        fs::remove_all(strToPath(pkg), ec);
+        mkDir(pkg + "/Game");
+        mkDir(pkg + "/Launcher");
+        writeFileText(pkg + "/Launcher/victory-3d-rtx-pareto-residency.exe", "MZ fake", nullptr);
+        std::string r = game::resolveRunner(pkg + "/Game", "");
+        CHECK(r.find("victory") != std::string::npos, "resolveRunner: пакетный Launcher");
+        CHECK(game::runnerLabel(r) == "Victory (пакет)", "runnerLabel: victory");
+        // явный путь важнее авто
+        writeFileText(pkg + "/vodka.exe", "MZ fake", nullptr);
+        r = game::resolveRunner(pkg + "/Game", pkg + "/vodka.exe");
+        CHECK(r.find("vodka") != std::string::npos, "resolveRunner: явный путь важнее");
+        CHECK(game::runnerLabel(r) == "VODKA", "runnerLabel: vodka");
+        CHECK(game::runnerLabel("") == "напрямую (exe)", "runnerLabel: напрямую");
+        // слоя нет — пусто (пойдёт напрямую с dll-фолбэком)
+        std::string pkg2 = instanceDir() + "/t_run2";
+        fs::remove_all(strToPath(pkg2), ec);
+        mkDir(pkg2 + "/Game");
+        CHECK(game::resolveRunner(pkg2 + "/Game", "").empty(), "resolveRunner: без слоя — пусто");
+    }
+
     // 7. дефолт профиля 3050
     {
         auto s = defaultSettings3050();
