@@ -1,4 +1,4 @@
-// САМОГОН ОТ БАТИ · SDL3-оболочка: immediate-mode UI на SDL_Renderer
+// ПОХМЕЛЬЕ · SDL3-оболочка: immediate-mode UI на SDL_Renderer
 #define SDL_MAIN_HANDLED
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_main.h> // SDL_SetMainReady (SDL.h не включает его намеренно)
@@ -1109,7 +1109,7 @@ static int fontProbe() {
     SDL_GetRenderOutputSize(g_ren, &w, &h);
     SDL_SetRenderDrawColor(g_ren, 10, 10, 14, 255);
     SDL_RenderClear(g_ren);
-    drawText(24, 24, "SAMOGON", C_GOLD, 1.5f);
+    drawText(24, 24, "ПОХМЕЛЬЕ", C_GOLD, 1.5f);
     drawText(24, 52, "OT BATI", C_GOLD, 1.5f);
     drawText(24, 82, "v2.0.0", C_DIM);
     const char* tabs[] = {"ИГРА", "РАНТАЙМЫ", "НАСТРОЙКИ", "СОХРАНЕНИЯ", "ЖУРНАЛ"};
@@ -1119,8 +1119,8 @@ static int fontProbe() {
     drawText(24, 510, "Папка с игрой: Обзор... MFG 2x DLSS", C_DIM, 1.0f);
 
     // диагностика
-    std::printf("width: SAMOGON(1.5)=%.1f  ЗАПУСТИТЬ(1.2)=%.1f  ЖУРНАЛ(1.05)=%.1f\n",
-                textWidth("SAMOGON", 1.5f), textWidth("ЗАПУСТИТЬ ИГРУ — настройки до мелочей", 1.2f),
+    std::printf("width: ПОХМЕЛЬЕ(1.5)=%.1f  ЗАПУСТИТЬ(1.2)=%.1f  ЖУРНАЛ(1.05)=%.1f\n",
+                textWidth("ПОХМЕЛЬЕ", 1.5f), textWidth("ЗАПУСТИТЬ ИГРУ — настройки до мелочей", 1.2f),
                 textWidth("ЖУРНАЛ", 1.05f));
     auto dump = [](const char* nm, uint32_t cp) {
         int idx = int(cp) - FIRST_CP;
@@ -1274,7 +1274,7 @@ int run() {
         std::fprintf(stderr, "SDL_Init: %s\n", SDL_GetError());
         return 2;
     }
-    std::string title = std::string("SAMOGON OT BATI v") + VERSION;
+    std::string title = std::string("ПОХМЕЛЬЕ v") + VERSION;
     g_win = SDL_CreateWindow(title.c_str(), W, H, 0);
     if (!g_win) {
         std::fprintf(stderr, "SDL_CreateWindow: %s\n", SDL_GetError());
@@ -1298,7 +1298,7 @@ int run() {
         logLine(LogLevel::Ok, "профиль RTX 3050 применён по умолчанию");
     }
 
-    logLine(LogLevel::Ok, std::string("САМОГОН ОТ БАТИ v") + VERSION + " · C++/SDL3 · ядро готово");
+    logLine(LogLevel::Ok, std::string("ПОХМЕЛЬЕ v") + VERSION + " · C++/SDL3 · ядро готово");
     logLine(LogLevel::Info, "данные: " + dataRoot());
 
     const bool smoke = getenv("SG_SMOKE") != nullptr;
@@ -1330,7 +1330,7 @@ int run() {
 
         // сайдбар
         fillRect(0, 0, SIDEBAR, H, C_SIDE);
-        drawText(24, 24, "SAMOGON", C_GOLD, 1.5f);
+        drawText(24, 24, "ПОХМЕЛЬЕ", C_GOLD, 1.5f);
         drawText(24, 52, "OT BATI", C_GOLD, 1.5f);
         drawText(24, 82, "v" + std::string(VERSION), C_DIM);
 

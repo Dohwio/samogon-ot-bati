@@ -1,4 +1,4 @@
-// САМОГОН ОТ БАТИ · точка входа C++/SDL3
+// ПОХМЕЛЬЕ · точка входа C++/SDL3
 #include <cstdio>
 #include <cstring>
 #include <string>

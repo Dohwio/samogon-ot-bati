@@ -1,4 +1,4 @@
-// САМОГОН ОТ БАТИ · рантаймы: реальные установщики (NGX/NuGet/GitHub) -> exeDir/runtimes
+// ПОХМЕЛЬЕ · рантаймы: реальные установщики (NGX/NuGet/GitHub) -> exeDir/runtimes
 #pragma once
 #include <string>
 #include <vector>

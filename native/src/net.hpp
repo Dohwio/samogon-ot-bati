@@ -1,4 +1,4 @@
-// САМОГОН ОТ БАТИ · сеть: скачивание с прогрессом (Windows: WinHTTP, Linux: curl)
+// ПОХМЕЛЬЕ · сеть: скачивание с прогрессом (Windows: WinHTTP, Linux: curl)
 #pragma once
 #include <functional>
 #include <string>
