@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -22,6 +23,7 @@
 
 #include "core.hpp"
 #include "game.hpp"
+#include "net.hpp"
 #include "runtimes.hpp"
 #include "ui.hpp"
 
@@ -36,7 +38,7 @@ namespace {
 
 constexpr int W = 1280, H = 800;
 constexpr int SIDEBAR = 208;
-constexpr const char* VERSION = "2.3.0";
+constexpr const char* VERSION = "2.4.0";
 
 // палитра (батина золотая)
 constexpr SDL_FColor C_BG{0.051f, 0.059f, 0.071f, 1};
@@ -60,6 +62,20 @@ constexpr int ATLAS = 1024;
 constexpr int FIRST_CP = 32, N_CP = 1075; // ASCII + кириллица + ё
 stbtt_bakedchar g_ch[N_CP];
 SDL_Texture* g_fontTex = nullptr;
+// экстра-глифы русской типографики: один непрерывный диапазон U+2010..U+2717
+// (stb пакует каждый вызов с начала атласа — несколько вызовов перетирают друг друга)
+constexpr int XP_ATLAS = 1024;
+constexpr int XP_LO = 0x2010, XP_HI = 0x2717;
+constexpr int XP_N = XP_HI - XP_LO + 1;
+stbtt_bakedchar g_ch2[XP_N];
+SDL_Texture* g_fontTex2 = nullptr;
+inline bool xpIndex(uint32_t cp, int* out) {
+    if (cp >= uint32_t(XP_LO) && cp <= uint32_t(XP_HI)) {
+        *out = int(cp - XP_LO);
+        return true;
+    }
+    return false;
+}
 float g_px = 16.0f;
 
 // ввод
@@ -116,6 +132,9 @@ void rtInstallOne(int i, bool alsoNext); // определение ниже (Р�
 Config g_cfg;
 bool g_dirty = false;
 std::string g_launchErr;
+std::string g_updateTo;   // есть новая версия на GitHub (под локом)
+std::mutex g_upMu;
+bool g_updateNew = false;
 game::State g_gst;
 std::vector<game::SaveSrc> g_saves;
 int g_saveSel = -1;
@@ -171,6 +190,11 @@ std::vector<uint32_t> u8cps(const std::string& s) {
 float textWidth(const std::string& s, float scale = 1.f) {
     float w = 0;
     for (uint32_t cp : u8cps(s)) {
+        int xp;
+        if (xpIndex(cp, &xp)) {
+            w += g_ch2[xp].xadvance * scale;
+            continue;
+        }
         int idx = int(cp) - FIRST_CP;
         if (idx < 0 || idx >= N_CP) idx = int('?') - FIRST_CP;
         w += g_ch[idx].xadvance * scale;
@@ -180,46 +204,106 @@ float textWidth(const std::string& s, float scale = 1.f) {
 
 void drawText(float x, float y, const std::string& s, const SDL_FColor& c, float scale = 1.f) {
     if (!g_fontTex) return; // без шрифта не рисуем — иначе сплошные блоки
-    static int dbgDraw = 0;
-    if (getenv("SG_FONT_PROBE") == nullptr) dbgDraw = 0;
     // y — верх строки; базовая линия ≈ y + 13*scale
     float penX = x, penY = y + 13.0f * scale;
     auto cps = u8cps(s);
-    std::vector<SDL_Vertex> verts;
+    std::vector<SDL_Vertex> verts, verts2;
     verts.reserve(cps.size() * 6);
     for (uint32_t cp : cps) {
-        int idx = int(cp) - FIRST_CP;
-        if (idx < 0 || idx >= N_CP) idx = int('?') - FIRST_CP;
+        int xp;
+        bool extra = xpIndex(cp, &xp);
+        stbtt_bakedchar* chset = extra ? g_ch2 : g_ch;
+        int aw = extra ? XP_ATLAS : ATLAS;
+        int idx;
+        if (extra) idx = xp;
+        else {
+            idx = int(cp) - FIRST_CP;
+            if (idx < 0 || idx >= N_CP) idx = int('?') - FIRST_CP;
+        }
         stbtt_aligned_quad q;
         float sx = penX, sy = penY;
-        stbtt_GetBakedQuad(g_ch, ATLAS, ATLAS, idx, &penX, &penY, &q, 1);
-        if (getenv("SG_FONT_PROBE") != nullptr && dbgDraw++ < 12)
-            std::printf("dbg cp=U+%04X idx=%d q=(%.1f,%.1f)-(%.1f,%.1f) pen=(%.1f,%.1f) scale=%.2f\n",
-                        cp, idx, q.x0, q.y0, q.x1, q.y1, penX, penY, scale);
+        stbtt_GetBakedQuad(chset, aw, aw, idx, &penX, &penY, &q, 1);
         if (scale != 1.f) {
-            auto sc = [&](float px, float py) {
-                return SDL_FPoint{sx + (px - sx) * scale, sy + (py - sy) * scale};
-            };
-            SDL_FPoint p0 = sc(q.x0, q.y0), p1 = sc(q.x1, q.y0), p2 = sc(q.x1, q.y1),
-                       p3 = sc(q.x0, q.y1);
-            // сдвигаем позицию карандаша с учётом масштаба
             penX = sx + (penX - sx) * scale;
             penY = sy + (penY - sy) * scale;
-            // UV берём из s/t (x/y — экранные координаты, не UV!)
-            SDL_FPoint t0{q.s0, q.t0}, t1{q.s1, q.t0}, t2{q.s1, q.t1}, t3{q.s0, q.t1};
-            SDL_Vertex v[6] = {{p0, c, t0}, {p1, c, t1}, {p2, c, t2},
-                               {p0, c, t0}, {p2, c, t2}, {p3, c, t3}};
-            for (auto& vv : v) verts.push_back(vv);
-        } else {
-            SDL_FPoint p0{q.x0, q.y0}, p1{q.x1, q.y0}, p2{q.x1, q.y1}, p3{q.x0, q.y1};
-            SDL_FPoint t0{q.s0, q.t0}, t1{q.s1, q.t0}, t2{q.s1, q.t1}, t3{q.s0, q.t1};
-            SDL_Vertex v[6] = {{p0, c, t0}, {p1, c, t1}, {p2, c, t2},
-                               {p0, c, t0}, {p2, c, t2}, {p3, c, t3}};
-            for (auto& vv : v) verts.push_back(vv);
         }
+        SDL_FPoint p0{q.x0, q.y0}, p1{q.x1, q.y0}, p2{q.x1, q.y1}, p3{q.x0, q.y1};
+        SDL_FPoint t0{q.s0, q.t0}, t1{q.s1, q.t0}, t2{q.s1, q.t1}, t3{q.s0, q.t1};
+        if (scale != 1.f) {
+            auto sc = [&](SDL_FPoint p) { return SDL_FPoint{sx + (p.x - sx) * scale, sy + (p.y - sy) * scale}; };
+            p0 = sc(p0); p1 = sc(p1); p2 = sc(p2); p3 = sc(p3);
+        }
+        SDL_Vertex v[6] = {{p0, c, t0}, {p1, c, t1}, {p2, c, t2},
+                           {p0, c, t0}, {p2, c, t2}, {p3, c, t3}};
+        auto& dst = extra ? verts2 : verts;
+        for (auto& vv : v) dst.push_back(vv);
     }
     if (!verts.empty())
         SDL_RenderGeometry(g_ren, g_fontTex, verts.data(), int(verts.size()), nullptr, 0);
+    if (!verts2.empty() && g_fontTex2)
+        SDL_RenderGeometry(g_ren, g_fontTex2, verts2.data(), int(verts2.size()), nullptr, 0);
+}
+
+// ============ дизайн-система: полигоны, иконки, пилюли ============
+void drawPoly(const std::vector<SDL_FPoint>& pts, const SDL_FColor& c) {
+    if (pts.size() < 3) return;
+    std::vector<SDL_Vertex> v;
+    v.reserve((pts.size() - 2) * 3);
+    for (size_t i = 1; i + 1 < pts.size(); i++) {
+        v.push_back({pts[0], c, {0, 0}});
+        v.push_back({pts[i], c, {0, 0}});
+        v.push_back({pts[i + 1], c, {0, 0}});
+    }
+    SDL_RenderGeometry(g_ren, nullptr, v.data(), int(v.size()), nullptr, 0);
+}
+
+void iconPlay(float x, float y, float s, const SDL_FColor& c) {
+    drawPoly({{x + s * .15f, y}, {x + s * .9f, y + s * .5f}, {x + s * .15f, y + s}}, c);
+}
+void iconDown(float x, float y, float s, const SDL_FColor& c) {
+    fillRect(x + s * .38f, y, s * .24f, s * .55f, c);
+    drawPoly({{x + s * .1f, y + s * .5f}, {x + s * .9f, y + s * .5f}, {x + s * .5f, y + s}}, c);
+}
+void iconSave(float x, float y, float s, const SDL_FColor& c) {
+    fillRect(x, y, s, s, c);
+    fillRect(x + s * .55f, y + s * .1f, s * .3f, s * .38f, C_SIDE);
+    fillRect(x + s * .16f, y + s * .6f, s * .68f, s * .3f, C_SIDE);
+}
+void iconMods(float x, float y, float s, const SDL_FColor& c) {
+    fillRect(x, y, s * .55f, s * .55f, c);
+    fillRect(x + s * .45f, y + s * .45f, s * .55f, s * .55f, c);
+}
+void iconGear(float x, float y, float s, const SDL_FColor& c) {
+    const int T = 8;
+    std::vector<SDL_FPoint> outer;
+    float cx = x + s * .5f, cy = y + s * .5f, R = s * .5f;
+    for (int i = 0; i < T * 2; i++) {
+        float ang = float(i) * 3.14159265f / T;
+        float r = (i % 2 == 0) ? R : R * .74f;
+        outer.push_back({cx + std::cos(ang) * r, cy + std::sin(ang) * r});
+    }
+    drawPoly(outer, c);
+    std::vector<SDL_FPoint> hole;
+    for (int i = 0; i < 16; i++) {
+        float ang = float(i) * 3.14159265f * 2.f / 16.f;
+        hole.push_back({cx + std::cos(ang) * R * .3f, cy + std::sin(ang) * R * .3f});
+    }
+    drawPoly(hole, C_SIDE);
+}
+void iconLog(float x, float y, float s, const SDL_FColor& c) {
+    fillRect(x, y, s, s * .18f, c);
+    fillRect(x, y + s * .4f, s, s * .18f, c);
+    fillRect(x, y + s * .8f, s * .65f, s * .18f, c);
+}
+
+// пилюля состояния: цветной бейдж справа в шапке
+void pill(float x, float y, const std::string& text, const SDL_FColor& c) {
+    float w = textWidth(text, 0.95f) + 30, h = 26;
+    SDL_FColor bg = c;
+    bg.a = 0.14f;
+    fillRect(x, y, w, h, bg);
+    fillRect(x, y, 3, h, c);
+    drawText(x + 13, y + 5, text, c, 0.95f);
 }
 
 // ============ виджеты ============
@@ -389,31 +473,76 @@ bool field(float x, float y, float w, std::string* s, int id) {
 
 void screenGame() {
     float x = SIDEBAR + 32, y = 36;
-    drawText(x, y, "ИГРА", C_GOLD, 1.6f);
-    y += 54;
+    g_gst = game::state();
 
-    // ——— карточка1: папка с игрой ———
-    fillRect(x, y, 968, 136, C_PANEL);
-    frameRect(x, y, 968, 136, C_LINE);
-    drawText(x + 16, y + 12, "ПАПКА С ИГРОЙ", C_DIM);
-    field(x + 16, y + 38, 776, &g_cfg.gameDir, 1);
-    if (button(x + 808, y + 37, 144, 34, "Обзор...")) {
-        std::string p = browseFolder();
-        if (!p.empty()) {
-            g_cfg.gameDir = p;
+    // кэш префлайта: пересчёт раз в2 с и сразу по «ПЕРЕВЕРИТЬ»/смене папки
+    static game::Preflight g_pf;
+    static Uint64 g_pfAt = 0;
+    Uint64 nowt = SDL_GetTicks();
+    if (g_pfAt == 0 || nowt - g_pfAt > 2000) {
+        g_pf = game::preflight(g_cfg);
+        g_pfAt = nowt;
+    }
+    int nOk = 0, nErr = 0, nWarn = 0;
+    std::string firstBad;
+    bool anyFix = false;
+    for (auto& k : g_pf.checks) {
+        if (k.st == game::Check::Ok) nOk++;
+        else {
+            if (k.st == game::Check::Warn) nWarn++;
+            if (k.st == game::Check::Err) {
+                nErr++;
+                if (firstBad.empty()) firstBad = k.title + ": " + k.detail;
+            }
+            if (k.fixable) anyFix = true;
+        }
+    }
+
+    // ——— шапка: заголовок + пилюля состояния ———
+    drawText(x, y, "ИГРА", C_GOLD, 1.6f);
+    bool run = g_gst.running;
+    {
+        std::string pt;
+        SDL_FColor pc = C_OK;
+        if (run) {
+            pt = "ИГРА ИДЁТ";
+            pc = C_OK;
+        } else if (nErr) {
+            pt = "ОШИБОК: " + std::to_string(nErr);
+            pc = C_ERR;
+        } else if (g_gst.hadExit) {
+            pt = "КОД ВЫХОДА " + std::to_string(g_gst.lastExit);
+            pc = g_gst.lastExit ? C_WARN : C_OK;
+        } else {
+            pt = nWarn ? "ГОТОВО С ОГОВОРКАМИ" : "ГОТОВО К ЗАПУСКУ";
+            pc = nWarn ? C_WARN : C_OK;
+        }
+        pill(x + 968 - (textWidth(pt, 0.95f) + 30), y + 5, pt, pc);
+    }
+    y += 46;
+
+    // ——— карточка: папка с игрой ———
+    fillRect(x, y, 968, 104, C_PANEL);
+    frameRect(x, y, 968, 104, C_LINE);
+    drawText(x + 16, y + 10, "ПАПКА С ИГРОЙ", C_DIM);
+    field(x + 16, y + 32, 776, &g_cfg.gameDir, 1);
+    if (button(x + 808, y + 31, 144, 34, "Обзор...")) {
+        std::string pp = browseFolder();
+        if (!pp.empty()) {
+            g_cfg.gameDir = pp;
             g_focus = 0;
             g_dirty = true;
-            logLine(LogLevel::Info, "папка игры: " + p);
+            g_pfAt = 0; // новая папка — проверить сразу
+            logLine(LogLevel::Info, "папка игры: " + pp);
         }
     }
     std::string perr;
     std::string target = game::pickExe(g_cfg.gameDir, g_cfg.exe, &perr);
-    float sy = y + 86;
+    float sy = y + 74;
     if (!target.empty()) {
-        fillRect(x + 16, sy + 3, 10, 10, C_OK);
-        drawText(x + 34, sy, "exe найден: ", C_DIM);
-        drawText(x + 34 + textWidth("exe найден: "), sy, target, C_OK);
-        // через что пойдёт запуск: свой слой VODKA (качается сам) / явный / пакетный фолбэк
+        fillRect(x + 16, sy + 3, 9, 9, C_OK);
+        drawText(x + 33, sy, "exe: ", C_DIM);
+        drawText(x + 33 + textWidth("exe: "), sy, pathToStr(strToPath(target).filename()), C_OK);
         std::string rEx;
         try {
             if (g_cfg.extra.contains("settings") && g_cfg.extra["settings"].is_object() &&
@@ -423,118 +552,58 @@ void screenGame() {
         } catch (...) {
         }
         std::string runner = game::resolveRunner(g_cfg.gameDir, rEx);
-        bool ourRt = rt::installed("runner", nullptr, nullptr);
-        bool have = !rEx.empty() || ourRt;
-        std::string lbl;
-        SDL_FColor lc = C_WARN;
-        if (have) {
-            lbl = game::runnerLabel(runner);
-            lc = C_OK;
-        } else {
-            lbl = "слой VODKA — скачается при запуске (25 МБ)";
-        }
-        fillRect(x + 16, sy + 25, 10, 10, have ? C_OK : C_ACC);
-        drawText(x + 34, sy + 22, "запуск через: ", C_DIM);
-        drawText(x + 34 + textWidth("запуск через: "), sy + 22, lbl, lc);
+        bool have = !rEx.empty() || rt::installed("runner", nullptr, nullptr);
+        std::string lbl = have ? game::runnerLabel(runner) : "слой скачается при запуске (25 МБ)";
+        float lx = x + 440;
+        fillRect(lx, sy + 3, 9, 9, have ? C_OK : C_ACC);
+        drawText(lx + 17, sy, "запуск: ", C_DIM);
+        drawText(lx + 17 + textWidth("запуск: "), sy, lbl, have ? C_OK : C_WARN);
     } else if (!g_cfg.gameDir.empty()) {
-        fillRect(x + 16, sy + 3, 10, 10, C_ERR);
-        drawText(x + 34, sy, perr, C_ERR);
+        fillRect(x + 16, sy + 3, 9, 9, C_ERR);
+        drawText(x + 33, sy, perr, C_ERR);
     } else {
-        fillRect(x + 16, sy + 3, 10, 10, C_ACC);
-        drawText(x + 34, sy,
-                 "укажи папку — лаунчер сам найдёт слой (Launcher/victory) или vodka.exe", C_DIM);
+        fillRect(x + 16, sy + 3, 9, 9, C_ACC);
+        drawText(x + 33, sy, "укажи папку с игрой — дальше всё автоматически", C_DIM);
     }
-    y += 152;
+    y += 104 + 16;
 
-    // ——— карточка2: быстрая графика (как Play в VODKA) ———
-    fillRect(x, y, 968, 172, C_PANEL);
-    frameRect(x, y, 968, 172, C_LINE);
-    drawText(x + 16, y + 12, "БЫСТРАЯ ГРАФИКА · сохраняется само, применяется при запуске (LARP_*)", C_DIM);
-    if (!g_cfg.extra.contains("settings") || !g_cfg.extra["settings"].is_object())
-        g_cfg.extra["settings"] = nlohmann::json::object();
-    auto& S = g_cfg.extra["settings"];
-    drawText(x + 16, y + 42, "Апскейлер", C_TEXT);
-    {
-        std::vector<std::string> items = {"DLSS 5 · Качество", "DLSS 5 · Баланс",
-                                          "DLSS 5 · Производительность", "FSR 3 · Качество",
-                                          "XeSS 3 · Качество", "Нативное разрешение"};
-        std::string cur = S.contains("qUpscale") && S["qUpscale"].is_string()
-                              ? S["qUpscale"].get<std::string>()
-                              : "DLSS 5 · Качество";
-        int idx = 0;
-        for (int i = 0; i < int(items.size()); i++)
-            if (items[i] == cur) idx = i;
-        if (combo(x + 16, y + 64, 340, items, &idx, 110)) {
-            S["qUpscale"] = items[idx];
-            g_dirty = true;
-        }
-    }
-    drawText(x + 396, y + 42, "Генерация кадров (MFG)", C_TEXT);
-    {
-        std::vector<std::string> items = {"Выкл", "2x", "3x", "4x"};
-        std::string cur = S.contains("qFgMul") && S["qFgMul"].is_string()
-                              ? S["qFgMul"].get<std::string>()
-                              : "2x";
-        if (cur == "2×") cur = "2x";
-        if (cur == "3×") cur = "3x";
-        if (cur == "4×") cur = "4x";
-        int idx = 1;
-        for (int i = 0; i < int(items.size()); i++)
-            if (items[i] == cur) idx = i;
-        if (combo(x + 396, y + 64, 150, items, &idx, 111)) {
-            S["qFgMul"] = items[idx];
-            g_dirty = true;
-        }
-    }
-    drawText(x + 590, y + 42, "При запуске", C_TEXT);
-    bool copyRt = true;
-    if (S.contains("copyRt") && S["copyRt"].is_boolean()) copyRt = S["copyRt"].get<bool>();
-    if (checkbox(x + 590, y + 68, "Копировать рантаймы (DLSS/MFG) в папку игры", &copyRt)) {
-        S["copyRt"] = copyRt;
-        g_dirty = true;
+    // ——— HERO: крупный статус слева, кнопка справа ———
+    fillRect(x, y, 968, 92, C_PANEL);
+    frameRect(x, y, 968, 92, C_LINE);
+    fillRect(x, y, 4, 92, run ? C_OK : (nErr ? C_ERR : C_GOLD));
+    if (run) {
+        float a = 0.55f + 0.45f * std::sin(float(SDL_GetTicks()) / 300.f);
+        SDL_FColor dot = C_OK;
+        dot.a = a;
+        fillRect(x + 24, y + 24, 14, 14, dot);
+        drawText(x + 50, y + 15, "ИГРА ИДЁТ", C_OK, 1.5f);
+        std::string l2 = "pid " + std::to_string(g_gst.pid) + " · " + g_gst.exe;
+        bool badWin = !g_gst.hasWindow && g_gst.ageMs > 15000;
+        l2 += g_gst.hasWindow ? " · окно найдено"
+                              : (badWin ? " · ОКНО НЕ ПОЯВИЛОСЬ >15 с — launch.log"
+                                        : " · окно: процесс стартует…");
+        drawText(x + 50, y + 56, l2, badWin ? C_ERR : C_DIM);
+    } else if (g_gst.hadExit) {
+        std::string dec = decodeExit(g_gst.lastExit);
+        drawText(x + 24, y + 15, "код выхода " + std::to_string(g_gst.lastExit),
+                 dec.empty() ? C_WARN : C_ERR, 1.4f);
+        std::string d2 = decodeExitFull(g_gst.lastExit);
+        if (d2.empty()) d2 = dec.empty() ? "подробности — в launch.log ниже" : dec;
+        drawText(x + 24, y + 56, d2, C_DIM);
+    } else if (!g_launchErr.empty()) {
+        drawText(x + 24, y + 17, g_launchErr, C_ERR, 1.2f);
+        drawText(x + 24, y + 56, "смотри «ПРОВЕРКА» справа и журнал ниже", C_DIM);
+    } else {
+        drawText(x + 24, y + 15, "НЕ ЗАПУЩЕНА", C_TEXT, 1.5f);
+        drawText(x + 24, y + 56,
+                 nErr ? "есть ошибки проверки — кнопка справа расскажет какие"
+                      : "настройки сохраняются сами · проверка пройдена — жми кнопку",
+                 C_DIM);
     }
 
-    // ——— строка2: разрешение / лимит FPS / окно / HDR / Reflex (всё уходит в LARP_*) ———
-    drawText(x + 16, y + 100, "Разрешение", C_TEXT);
-    {
-        std::vector<std::string> items = {"1920 x 1080", "2560 x 1440", "3840 x 2160"};
-        std::vector<std::string> vals = {"0", "0.7", "1.6"};
-        std::string cur =
-            S.contains("qRes") && S["qRes"].is_string() ? S["qRes"].get<std::string>() : "0";
-        int idx = 0;
-        for (int i = 0; i < int(vals.size()); i++)
-            if (vals[i] == cur) idx = i;
-        if (combo(x + 16, y + 122, 200, items, &idx, 112)) {
-            S["qRes"] = vals[idx];
-            g_dirty = true;
-        }
-    }
-    auto qrow = [&](float cx, float cw, const char* label, const std::vector<std::string>& items,
-                    const char* key, const char* dflt, int cid) {
-        drawText(cx, y + 100, label, C_TEXT);
-        std::string cur = S.contains(key) && S[key].is_string() ? S[key].get<std::string>() : dflt;
-        bool found = false;
-        for (auto& it : items)
-            if (it == cur) found = true;
-        if (!found) cur = dflt; // старые/чужие значения -> «Авто»/дефолт
-        int idx = 0;
-        for (int i = 0; i < int(items.size()); i++)
-            if (items[i] == cur) idx = i;
-        if (combo(cx, y + 122, cw, items, &idx, cid)) {
-            S[key] = items[idx];
-            g_dirty = true;
-        }
-    };
-    qrow(x + 232, 130, "Лимит FPS", {"30", "60", "120", "Авто"}, "qCap", "60", 113);
-    qrow(x + 386, 160, "Окно", {"Авто", "Без окна", "Оконное"}, "qDisplay", "Авто", 114);
-    qrow(x + 566, 120, "HDR", {"Авто", "Выкл", "Вкл"}, "qHdr", "Авто", 115);
-    qrow(x + 716, 140, "Reflex", {"Авто", "Выкл", "On", "Boost"}, "qReflex", "Авто", 116);
-    y += 188;
-
-    // ——— запуск ———
-    g_gst = game::state();
-    bool run = g_gst.running;
-    if (button(x, y, 300, 56, run ? "ОСТАНОВИТЬ ИГРУ" : "ЗАПУСТИТЬ ИГРУ", !run, run)) {
+    // ——— кнопка запуска и весь флоу (сохранение, префлайт, слой) ———
+    if (button(x + 968 - 324, y + 18, 300, 56, run ? "ОСТАНОВИТЬ ИГРУ" : "ЗАПУСТИТЬ ИГРУ",
+               !run, run)) {
         if (run) {
             game::stop();
             logLine(LogLevel::Warn, "остановка по кнопке пользователя");
@@ -624,124 +693,143 @@ void screenGame() {
                 doLaunch();
             }
         }
-    }         // кнопка
-    float stx = x + 330;
-    if (run) {
-        drawText(stx, y + 4, "ИГРА ИДЁТ", C_OK, 1.3f);
-        drawText(stx, y + 30, "pid " + std::to_string(g_gst.pid) + " · " + g_gst.exe, C_DIM);
-        // честный статус окна: «типа запустило но не видно» больше не невидимо
-        if (g_gst.hasWindow) {
-            drawText(stx, y + 52, "окно найдено", C_OK);
-        } else if (g_gst.ageMs > 15000) {
-            drawText(stx, y + 52, "окно НЕ появилось >15 с — launch.log", C_ERR);
-        } else {
-            drawText(stx, y + 52, "окно: процесс стартует…", C_DIM);
-        }
-    } else if (g_gst.hadExit) {
-        std::string dec = decodeExit(g_gst.lastExit);
-        drawText(stx, y + 4, "код выхода " + std::to_string(g_gst.lastExit),
-                 dec.empty() ? C_DIM : C_ERR, 1.2f);
-        if (!dec.empty()) drawText(stx, y + 30, dec, C_WARN);
-        if (!decodeExitFull(g_gst.lastExit).empty())
-            drawText(stx, y + 52, decodeExitFull(g_gst.lastExit), C_DIM);
-    } else if (!g_launchErr.empty()) {
-        drawText(stx, y + 4, g_launchErr, C_ERR, 1.1f);
-        drawText(stx, y + 30, "проверь папку и exe выше", C_DIM);
-    } else {
-        drawText(stx, y + 16, "не запущена", C_DIM, 1.1f);
-    }
-    y += 76;
+    } // кнопка
+    y += 92 + 16;
 
-    // ——— проверка перед запуском (префлайт, как PC Setup в VODKA) ———
+    // ——— две колонки: слева графика, справа проверка ———
+    const float colL = 600, colR = 352, gap = 16;
+    float gy = y;
+
+    // ЛЕВО: графика-сетка 2×4
+    fillRect(x, gy, colL, 260, C_PANEL);
+    frameRect(x, gy, colL, 260, C_LINE);
+    drawText(x + 16, gy + 10, "ГРАФИКА · применяется при следующем запуске (LARP_*)", C_DIM);
+    if (!g_cfg.extra.contains("settings") || !g_cfg.extra["settings"].is_object())
+        g_cfg.extra["settings"] = nlohmann::json::object();
+    auto& S = g_cfg.extra["settings"];
+    auto qcell = [&](float cx, float cy, float cw, const std::string& label,
+                     const std::vector<std::string>& items, const char* key, const char* dflt,
+                     int cid) {
+        drawText(cx, cy, label, C_TEXT);
+        std::string cur = S.contains(key) && S[key].is_string() ? S[key].get<std::string>() : dflt;
+        bool found = false;
+        for (auto& it : items)
+            if (it == cur) found = true;
+        if (!found) cur = dflt; // старые/чужие значения -> дефолт
+        int idx = 0;
+        for (int i = 0; i < int(items.size()); i++)
+            if (items[i] == cur) idx = i;
+        if (combo(cx, cy + 22, cw, items, &idx, cid)) {
+            S[key] = items[idx];
+            g_dirty = true;
+        }
+    };
+    float c1 = x + 16, c2 = x + 300;
+    float r0 = gy + 38, r1 = gy + 96, r2 = gy + 154, r3 = gy + 212;
+    qcell(c1, r0, 270, "Апскейлер",
+          {"DLSS 5 · Качество", "DLSS 5 · Баланс", "DLSS 5 · Производительность",
+           "FSR 3 · Качество", "XeSS 3 · Качество", "Нативное разрешение"},
+          "qUpscale", "DLSS 5 · Качество", 110);
+    qcell(c2, r0, 270, "Генерация кадров (MFG)", {"Выкл", "2x", "3x", "4x"}, "qFgMul", "2x", 111);
+    // разрешение — значения0/0.7/1.6 под подписями
     {
-        static game::Preflight g_pf;
-        static Uint64 g_pfAt = 0;
-        Uint64 nowt = SDL_GetTicks();
-        if (g_pfAt == 0 || nowt - g_pfAt > 2000) {
-            g_pf = game::preflight(g_cfg);
-            g_pfAt = nowt;
+        drawText(c1, r1, "Разрешение", C_TEXT);
+        std::vector<std::string> items = {"1920 x 1080", "2560 x 1440", "3840 x 2160"};
+        std::vector<std::string> vals = {"0", "0.7", "1.6"};
+        std::string cur =
+            S.contains("qRes") && S["qRes"].is_string() ? S["qRes"].get<std::string>() : "0";
+        int idx = 0;
+        for (int i = 0; i < int(vals.size()); i++)
+            if (vals[i] == cur) idx = i;
+        if (combo(c1, r1 + 22, 270, items, &idx, 112)) {
+            S["qRes"] = vals[idx];
+            g_dirty = true;
         }
-        int nOk = 0, nErr = 0, nWarn = 0;
-        std::string firstBad;
-        bool anyFix = false;
-        for (auto& k : g_pf.checks) {
-            if (k.st == game::Check::Ok) nOk++;
-            else {
-                if (k.st == game::Check::Warn) nWarn++;
-                if (k.st == game::Check::Err) {
-                    nErr++;
-                    if (firstBad.empty()) firstBad = k.title + ": " + k.detail;
-                }
-                if (k.fixable) anyFix = true;
-            }
+    }
+    qcell(c2, r1, 270, "Лимит FPS", {"30", "60", "120", "Авто"}, "qCap", "60", 113);
+    qcell(c1, r2, 270, "Режим окна", {"Авто", "Без окна", "Оконное"}, "qDisplay", "Авто", 114);
+    qcell(c2, r2, 270, "HDR", {"Авто", "Выкл", "Вкл"}, "qHdr", "Авто", 115);
+    qcell(c1, r3, 270, "NVIDIA Reflex", {"Авто", "Выкл", "On", "Boost"}, "qReflex", "Авто", 116);
+    {
+        drawText(c2, r3, "Рантаймы в папку игры", C_TEXT);
+        bool copyRt = true;
+        if (S.contains("copyRt") && S["copyRt"].is_boolean()) copyRt = S["copyRt"].get<bool>();
+        if (checkbox(c2, r3 + 26, "DLSS/MFG-файлы рядом с exe", &copyRt)) {
+            S["copyRt"] = copyRt;
+            g_dirty = true;
         }
-        drawText(x, y, "ПРОВЕРКА ПЕРЕД ЗАПУСКОМ", C_DIM);
-        {
-            std::string s = std::to_string(nOk) + "/" + std::to_string(int(g_pf.checks.size()));
-            if (nErr) s += " · ошибок: " + std::to_string(nErr);
-            else if (nWarn) s += " · предупреждений: " + std::to_string(nWarn);
-            else s += " · всё готово";
-            drawText(x + 250, y, s, nErr ? C_ERR : (nWarn ? C_WARN : C_OK));
-        }
-        if (button(x + 560, y - 5, 104, 24, "ПЕРЕВЕРИТЬ")) g_pfAt = 0;
-        if (anyFix && button(x + 674, y - 5, 104, 24, "ИСПРАВИТЬ")) {
-            std::string m;
-            bool okr = game::autoRepair(&m);
-            toast(okr ? "Авто-ремонт" : "Ремонт", m);
-            g_pfAt = 0;
-        }
-        if (button(x + 788, y - 5, 104, 24, "ОТЧЁТ")) {
-            std::string path = instanceDir() + "/otchet.txt";
-            if (writeFileText(path, game::systemReport(g_cfg)))
-                toast("Отчёт создан", path);
-            else
-                toast("Ошибка", "отчёт не записался");
-            g_pfAt = 0;
-        }
-        y += 26;
-        float cx = x;
-        int i = 0;
-        for (auto& k : g_pf.checks) {
-            SDL_FColor dc = k.st == game::Check::Ok ? C_OK
-                            : k.st == game::Check::Warn ? C_WARN
-                                                        : C_ERR;
-            fillRect(cx, y + 4, 9, 9, dc);
-            drawText(cx + 15, y, k.title, k.st == game::Check::Ok ? C_TEXT : dc);
-            cx += 160;
-            if (++i % 6 == 0) {
-                cx = x;
-                y += 24;
-            }
-        }
-        if (i % 6) y += 24;
-        if (!firstBad.empty()) {
-            drawText(x, y, "✗ " + firstBad, C_ERR);
-            y += 20;
-        }
-        y += 6;
     }
 
-    // ——— журнал запуска ———
+    // ПРАВО: проверка
+    float px = x + colL + gap;
+    fillRect(px, gy, colR, 260, C_PANEL);
+    frameRect(px, gy, colR, 260, C_LINE);
+    drawText(px + 16, gy + 10, "ПРОВЕРКА", C_DIM);
+    {
+        std::string cnt = std::to_string(nOk) + "/" + std::to_string(int(g_pf.checks.size()));
+        drawText(px + colR - 16 - textWidth(cnt), gy + 10, cnt,
+                 nErr ? C_ERR : (nWarn ? C_WARN : C_OK));
+    }
+    if (!firstBad.empty()) {
+        std::string s = "! " + firstBad;
+        std::string trimmed = s;
+        while (trimmed.size() > 6 && textWidth(trimmed + "…") > colR - 32) trimmed.pop_back();
+        drawText(px + 16, gy + 34, trimmed + (trimmed.size() < s.size() ? "…" : ""), C_ERR);
+    } else if (nWarn) {
+        drawText(px + 16, gy + 34, "есть предупреждения — запуск разрешён", C_WARN);
+    } else {
+        drawText(px + 16, gy + 34, "всё готово к запуску", C_OK);
+    }
+    // чипы: 2 колонки × 4 ряда
+    for (int i = 0; i < int(g_pf.checks.size()); i++) {
+        auto& k = g_pf.checks[i];
+        float cx = px + 16 + (i % 2) * 168;
+        float cy = gy + 62 + (i / 2) * 26;
+        SDL_FColor dc = k.st == game::Check::Ok ? C_OK
+                        : k.st == game::Check::Warn ? C_WARN
+                                                    : C_ERR;
+        fillRect(cx, cy + 4, 9, 9, dc);
+        drawText(cx + 15, cy, k.title, k.st == game::Check::Ok ? C_TEXT : dc, 0.95f);
+    }
+    if (button(px + 16, gy + 214, 100, 30, "ПЕРЕВЕРИТЬ")) g_pfAt = 0;
+    if (button(px + 124, gy + 214, 100, 30, "ИСПРАВИТЬ", true, false, anyFix)) {
+        std::string m;
+        bool okr = game::autoRepair(&m);
+        toast(okr ? "Авто-ремонт" : "Ремонт", m);
+        g_pfAt = 0;
+    }
+    if (button(px + 232, gy + 214, 104, 30, "ОТЧЁТ")) {
+        std::string path = instanceDir() + "/otchet.txt";
+        if (writeFileText(path, game::systemReport(g_cfg)))
+            toast("Отчёт создан", path);
+        else
+            toast("Ошибка", "отчёт не записался");
+        g_pfAt = 0;
+    }
+
+    y = gy + 260 + 16;
+
+    // ——— журнал запуска (терминал) ———
     drawText(x, y, "ЖУРНАЛ ЗАПУСКА", C_DIM);
     y += 22;
-    fillRect(x, y, 968, 116, C_PANEL);
+    fillRect(x, y, 968, 116, C_SIDE);
+    frameRect(x, y, 968, 116, C_LINE);
     auto tail = logTail(4);
-    float ly = y + 12;
+    float ly = y + 10;
     for (auto& [lv, msg] : tail) {
         SDL_FColor c = C_TEXT;
         if (lv == 1) c = C_OK;
         if (lv == 2) c = C_WARN;
         if (lv == 3) c = C_ERR;
-        drawText(x + 14, ly, msg, c);
-        ly += 22;
+        drawText(x + 14, ly, ">", C_GOLD);
+        drawText(x + 30, ly, msg, c);
+        ly += 24;
     }
-    y += 132;
-    drawText(x, y, "Данные: " + dataRoot(), C_DIM);
-    drawText(x, y + 18, "Рантаймы: " + runtimesRoot(), C_DIM);
-    drawText(x, y + 36, "Конфиг: " + configPath(), C_DIM);
+    y += 116 + 14;
+
+    // ——— подвал: пути одним мелким шрифтом ———
+    drawText(x, y, "данные: " + dataRoot() + "   ·   рантаймы: " + runtimesRoot(), C_DIM, 0.9f);
 }
-
-
 
 void rtInstallOne(int i, bool alsoNext) {
     g_rt[i].busy = true;
@@ -797,17 +885,17 @@ void screenRuntimes() {
     y += 40;
     drawText(x, y, "Реальные установщики: NVIDIA NGX, NuGet, GitHub · SHA-256 · папка: " +
                        runtimesRoot(),
-             C_DIM);
+             C_DIM, 0.92f);
     y += 30;
     auto list = rt::list();
-    if (button(x + 940, y - 46, 190, 34, g_rtAll ? "Идёт установка..." : "Установить все",
+    if (button(x + 818, y - 46, 190, 34, g_rtAll ? "Идёт установка..." : "Установить все",
                true, false, !g_rtAll && g_rtActive.load() < 0)) {
         g_rtAll = true;
         if (g_rtThread.joinable()) g_rtThread.detach();
         g_rtThread = std::thread([] { rtInstallOne(0, true); });
     }
     for (int i = 0; i < int(list.size()); i++) {
-        fillRect(x, y, 1130, 64, C_PANEL);
+        fillRect(x, y, 1008, 64, C_PANEL);
         drawText(x + 16, y + 10, list[i].name, C_TEXT, 1.1f);
         drawText(x + 16, y + 34, list[i].version, C_DIM);
         std::vector<std::string> files;
@@ -822,12 +910,12 @@ void screenRuntimes() {
                 stage = g_rt[i].stage;
             }
             drawText(x + 430, y + 10, stage, C_WARN);
-            fillRect(x + 430, y + 36, 420, 8, C_ACC);
+            fillRect(x + 430, y + 36, 360, 8, C_ACC);
             int p = pct < 0 ? 0 : pct;
-            fillRect(x + 430, y + 36, 420 * p / 100.f, 8, C_GOLD);
+            fillRect(x + 430, y + 36, 360 * p / 100.f, 8, C_GOLD);
             char b[16];
             std::snprintf(b, sizeof(b), "%d%%", p);
-            drawText(x + 862, y + 30, b, C_TEXT);
+            drawText(x + 800, y + 30, b, C_TEXT);
         } else if (pct == -2) {
             std::string err;
             {
@@ -846,7 +934,7 @@ void screenRuntimes() {
             drawText(x + 430, y + 10, "не установлено", C_DIM);
         }
         bool anyBusy = g_rtActive.load() >= 0;
-        if (button(x + 1000, y + 14, 110, 36, inst ? "Проверить" : "Установить", !inst,
+        if (button(x + 882, y + 14, 110, 36, inst ? "Проверить" : "Установить", !inst,
                    false, !busy && !anyBusy)) {
             if (inst) {
                 logLine(LogLevel::Ok, list[i].name + ": " + std::to_string(files.size()) +
@@ -1219,7 +1307,7 @@ void screenLog() {
     float x = SIDEBAR + 32, y = 40;
     drawText(x, y, "ЖУРНАЛ", C_GOLD, 1.6f);
     y += 40;
-    fillRect(x, y, 1050, 640, C_PANEL);
+    fillRect(x, y, 1008, 640, C_PANEL);
     auto all = logTail(120);
     float ly = y + 12 - g_logScroll;
     g_logScrollMax = int(all.size()) * 20 - 610;
@@ -1285,6 +1373,32 @@ bool initFont() {
     if (!g_fontTex) return false;
     SDL_SetTextureBlendMode(g_fontTex, SDL_BLENDMODE_BLEND);
     SDL_UpdateTexture(g_fontTex, nullptr, rgba.data(), ATLAS * 4);
+
+    // второй атлас: экстра-глифы (– — … ≥ ✓) одним непрерывным запеком
+    {
+        std::vector<unsigned char> at2(size_t(XP_ATLAS) * XP_ATLAS, 0);
+        int baked = stbtt_BakeFontBitmap(buf.data(), 0, g_px, at2.data(), XP_ATLAS, XP_ATLAS,
+                                         XP_LO, XP_N, g_ch2);
+        // stb возвращает отрицательное «сколько влезло» — это норма; важно, что критические
+        // глифы на месте: — (2014), ≥ (2265), … (2026), ✓ (2713)
+        auto ok = [&](uint32_t cp) {
+            auto& g = g_ch2[cp - XP_LO];
+            return g.x1 > g.x0;
+        };
+        if (baked == 0 || !ok(0x2014) || !ok(0x2026) || !ok(0x2265) || !ok(0x2713))
+            logLine(LogLevel::Err, "экстра-атлас: критические глифы не запеклись — типографика сломается");
+        std::vector<unsigned char> rgba2(at2.size() * 4);
+        for (size_t i = 0; i < at2.size(); i++) {
+            rgba2[i * 4] = rgba2[i * 4 + 1] = rgba2[i * 4 + 2] = 255;
+            rgba2[i * 4 + 3] = at2[i];
+        }
+        g_fontTex2 = SDL_CreateTexture(g_ren, SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_STATIC,
+                                       XP_ATLAS, XP_ATLAS);
+        if (g_fontTex2) {
+            SDL_SetTextureBlendMode(g_fontTex2, SDL_BLENDMODE_BLEND);
+            SDL_UpdateTexture(g_fontTex2, nullptr, rgba2.data(), XP_ATLAS * 4);
+        }
+    }
     return true;
 }
 
@@ -1488,6 +1602,28 @@ int run() {
     logLine(LogLevel::Ok, std::string("ПОХМЕЛЬЕ v") + VERSION + " · C++/SDL3 · ядро готово");
     logLine(LogLevel::Info, "данные: " + dataRoot());
 
+    // авто-проверка обновлений на GitHub (как в VODKA — сама смотрит релизы)
+    std::thread([] {
+        std::string body, e;
+        if (net::fetchText("https://api.github.com/repos/Dohwio/samogon-ot-bati/releases/latest",
+                           &body, &e)) {
+            auto p = body.find("\"tag_name\"");
+            if (p == std::string::npos) return;
+            auto c = body.find(':', p);
+            auto q1 = body.find('"', c + 1);
+            auto q2 = body.find('"', q1 + 1);
+            if (q1 == std::string::npos || q2 == std::string::npos) return;
+            std::string tag = body.substr(q1 + 1, q2 - q1 - 1);
+            if (newerVer(VERSION, tag)) {
+                std::lock_guard<std::mutex> lk(g_upMu);
+                if (g_updateTo.empty()) {
+                    g_updateTo = tag;
+                    g_updateNew = true;
+                }
+            }
+        }
+    }).detach();
+
     const bool smoke = getenv("SG_SMOKE") != nullptr;
     int smokeFrames = 0;
     bool quit = false;
@@ -1504,6 +1640,25 @@ int run() {
             quit = true;
         }
         pumpEvents(&quit);
+
+        // тост «вышло обновление» — из главного потока (тосты не потокобезопасны)
+        {
+            std::lock_guard<std::mutex> lk(g_upMu);
+            if (g_updateNew) {
+                g_updateNew = false;
+                toast("Вышло " + g_updateTo, "скачай свежий Setup с GitHub");
+            }
+        }
+
+        // smoke: обходим все вкладки, скрин — главной (или SG_TAB=N — конкретная)
+        if (smoke) {
+            const char* sgt = getenv("SG_TAB");
+            if (sgt) g_tab = std::atoi(sgt);
+            else {
+                if (smokeFrames < 150) g_tab = smokeFrames / 25;
+                if (smokeFrames >= 138) g_tab = 0;
+            }
+        }
 
         // отложенный запуск: слой докачался — стартуем сразу (флоу не обрывается)
         if (g_pendingLaunch && !g_rtAll.load() && g_rtActive.load() < 0) {
@@ -1532,29 +1687,47 @@ int run() {
         setColor(C_BG);
         SDL_RenderClear(g_ren);
 
-        // сайдбар
+        // сайдбар: бренд, навигация с иконками, футер
         fillRect(0, 0, SIDEBAR, H, C_SIDE);
-        drawText(24, 24, "ПОХМЕЛЬЕ", C_GOLD, 1.5f);
-        drawText(24, 52, "OT BATI", C_GOLD, 1.5f);
-        drawText(24, 82, "v" + std::string(VERSION), C_DIM);
+        drawText(24, 26, "ПОХМЕЛЬЕ", C_GOLD, 1.5f);
+        drawText(24, 56, "OT BATI · C++/SDL3", C_DIM, 0.9f);
+        fillRect(24, 84, SIDEBAR - 48, 1, C_LINE);
 
         const char* tabs[] = {"ИГРА", "РАНТАЙМЫ", "СОХРАНЕНИЯ", "МОДЫ", "НАСТРОЙКИ", "ЖУРНАЛ"};
+        void (*icons[])(float, float, float, const SDL_FColor&) = {iconPlay, iconDown, iconSave,
+                                                                   iconMods, iconGear, iconLog};
         for (int i = 0; i < 6; i++) {
-            float ty = 130 + i * 52;
+            float ty = 104 + i * 50;
             bool sel = g_tab == i;
-            if (sel) fillRect(0, ty, 4, 48, C_GOLD);
-            bool hov = inside(0, ty, SIDEBAR, 48);
-            if (hov) fillRect(8, ty, SIDEBAR - 16, 48, sel ? C_ACC : C_PANEL);
-            drawText(28, ty + 15, tabs[i], sel ? C_GOLD : (hov ? C_TEXT : C_DIM), 1.05f);
+            if (sel) fillRect(0, ty, 4, 46, C_GOLD);
+            bool hov = inside(0, ty, SIDEBAR, 46);
+            if (hov) fillRect(8, ty, SIDEBAR - 16, 46, sel ? C_ACC : C_PANEL);
+            SDL_FColor ic = sel ? C_GOLD : (hov ? C_TEXT : C_DIM);
+            icons[i](24, ty + 14, 18, ic);
+            drawText(54, ty + 14, tabs[i], sel ? C_GOLD : (hov ? C_TEXT : C_DIM), 1.0f);
             if (hov && g_click) {
                 g_tab = i;
                 g_openCombo = -1;
             }
         }
-        drawText(24, H - 76, "данные:", C_DIM);
-        drawText(24, H - 58, "app.dohwio", C_TEXT);
-        drawText(24, H - 40, ".samogon", C_TEXT);
-        drawText(24, H - 22, "GPL-3.0 · фанат", C_DIM);
+        {
+            std::string upd;
+            {
+                std::lock_guard<std::mutex> lk(g_upMu);
+                upd = g_updateTo;
+            }
+            float fy = H - 92;
+            fillRect(24, fy, SIDEBAR - 48, 1, C_LINE);
+            if (!upd.empty()) {
+                fillRect(24, fy + 14, 9, 9, C_GOLD);
+                drawText(41, fy + 10, "вышло " + upd, C_GOLD, 0.95f);
+                drawText(24, fy + 34, "нужен новый Setup", C_DIM, 0.9f);
+                drawText(24, fy + 56, "GPL-3.0 · фанат", C_DIM, 0.9f);
+            } else {
+                drawText(24, fy + 12, "v" + std::string(VERSION), C_TEXT, 0.95f);
+                drawText(24, fy + 34, "GPL-3.0 · фанат", C_DIM, 0.9f);
+            }
+        }
 
         // контент
         switch (g_tab) {
@@ -1584,6 +1757,7 @@ int run() {
 
     if (g_rtThread.joinable()) g_rtThread.detach();
     SDL_DestroyTexture(g_fontTex);
+    if (g_fontTex2) SDL_DestroyTexture(g_fontTex2);
     SDL_DestroyRenderer(g_ren);
     SDL_DestroyWindow(g_win);
     SDL_Quit();

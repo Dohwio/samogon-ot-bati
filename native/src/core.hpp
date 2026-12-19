@@ -60,6 +60,10 @@ Config cfgLoad();
 bool cfgSave(const Config& c, std::string* err = nullptr);
 void cfgMigrateLegacy(); // старый config.json рядом с exe -> instance/config.json
 
+// ---------- версии ----------
+// true, если candidate новее have (сравнение "2.4.0"/"v2.5.0" по числовым частям)
+bool newerVer(const std::string& have, const std::string& candidate);
+
 // ---------- коды выхода Windows ----------
 // возвращает короткую расшифровку или "" (полная — decodeExitFull)
 std::string decodeExit(int64_t code);

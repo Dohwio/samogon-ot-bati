@@ -2,8 +2,10 @@
 #include "core.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <fstream>
@@ -502,6 +504,33 @@ std::string decodeExit(int64_t code) {
 std::string decodeExitFull(int64_t code) {
     auto* e = findExit(code);
     return e ? e->full : "";
+}
+
+// ---------- версии ----------
+bool newerVer(const std::string& have, const std::string& candidate) {
+    auto parts = [](std::string s) {
+        std::vector<int> out;
+        while (!s.empty() && (s[0] == 'v' || s[0] == 'V')) s.erase(0, 1);
+        std::string cur;
+        for (char c : s) {
+            if (c == '.') {
+                out.push_back(cur.empty() ? 0 : std::atoi(cur.c_str()));
+                cur.clear();
+            } else if (isdigit((unsigned char)c))
+                cur.push_back(c);
+            else
+                break;
+        }
+        out.push_back(cur.empty() ? 0 : std::atoi(cur.c_str()));
+        return out;
+    };
+    auto a = parts(have), b = parts(candidate);
+    size_t n = std::max(a.size(), b.size());
+    for (size_t i = 0; i < n; i++) {
+        int ia = i < a.size() ? a[i] : 0, ib = i < b.size() ? b[i] : 0;
+        if (ib != ia) return ib > ia;
+    }
+    return false;
 }
 
 // ================================================================= дефолты 3050

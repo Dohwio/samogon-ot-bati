@@ -31,7 +31,7 @@ static void setEnvVar(const char* k, const char* v) {
 #endif
 }
 
-static const char* VER = "2.3.0";
+static const char* VER = "2.4.0";
 
 // ================= selftest: ноль багов — проверяем всё локально =================
 static int g_fail = 0;
@@ -161,6 +161,15 @@ static int selftest(bool netTest) {
                   rep.find("[префлайт]") != std::string::npos,
               "systemReport содержит все секции");
         CHECK(rep.find("AVX2") != std::string::npos, "systemReport: строка AVX2");
+    }
+
+    // 4г. версии: авто-проверка обновлений
+    {
+        CHECK(newerVer("2.3.0", "2.4.0"), "newerVer: 2.4.0 новее 2.3.0");
+        CHECK(!newerVer("2.4.0", "2.4.0"), "newerVer: равные не новее");
+        CHECK(!newerVer("2.5.0", "2.4.1"), "newerVer: 2.4.1 не новее 2.5.0");
+        CHECK(newerVer("v2.4.0", "v2.10.0"), "newerVer: 2.10 > 2.4 (числа, не строки)");
+        CHECK(!newerVer("2.4.0", "v2.3.9"), "newerVer: префикс v учитывается");
     }
 
     // 5. zip roundtrip (miniz)
