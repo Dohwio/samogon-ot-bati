@@ -9,6 +9,13 @@ namespace sg::game {
 // папка -> подходящий exe (приоритет: vodka.exe, gta6.exe, ...)
 std::string pickExe(const std::string& dir, const std::string& want, std::string* err);
 
+// ---------- игровые библиотеки (Xbox-стек: xmem, d3d12_xs, xg_xs, chad, ...) ----------
+// каких dll не хватает рядом с exe (они в пакете игры, не в нашей выдаче)
+std::vector<std::string> missingGameDlls(const std::string& dir);
+// ищет недостающие dll в папках пакета (выше по дереву, до4 уровней) и копирует к exe;
+// возвращает число скопированных, err — что так и не нашлось
+int fetchGameDlls(const std::string& dir, std::vector<std::string>* copied, std::string* err);
+
 // готовит конфиг+рантаймы и запускает; на отказ — err
 bool launch(std::string* err);
 void stop();

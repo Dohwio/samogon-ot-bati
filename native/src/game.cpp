@@ -6,7 +6,9 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <map>
 #include <mutex>
+#include <set>
 #include <thread>
 
 #include "core.hpp"
@@ -207,6 +209,81 @@ void stop() {
 #else
     if (pid > 0) kill(pid_t(pid), SIGTERM);
 #endif
+}
+
+// ---------- игровые библиотеки (Xbox-стек ларп/VODKA) ----------
+namespace {
+const char* kGameDlls[] = {"xmem.dll",   "d3d12_xs.dll", "xg_xs.dll", "XCRDAPI.dll",
+                           "chad.dll",   "xapu.dll",     "AcpHal.dll", nullptr};
+
+void searchDlls(const fs::path& dir, int depth, const std::set<std::string>& want,
+                std::map<std::string, fs::path>& found, const fs::path& skip) {
+    if (depth < 0 || found.size() == want.size() || dir.empty()) return;
+    std::error_code ec;
+    for (auto& e : fs::directory_iterator(dir, ec)) {
+        if (found.size() == want.size()) return;
+        if (e.is_regular_file(ec)) {
+            std::string low = toLower(pathToStr(e.path().filename()));
+            if (want.count(low) && !found.count(low)) found[low] = e.path();
+        }
+    }
+    if (depth == 0) return;
+    for (auto& e : fs::directory_iterator(dir, ec)) {
+        if (found.size() == want.size()) return;
+        if (!e.is_directory(ec)) continue;
+        if (!skip.empty() && e.path().lexically_normal() == skip) continue; // не ныряем в саму папку exe
+        searchDlls(e.path(), depth - 1, want, found, skip);
+    }
+}
+} // namespace
+
+std::vector<std::string> missingGameDlls(const std::string& dir) {
+    std::vector<std::string> miss;
+    if (dir.empty()) return miss;
+    for (const char** p = kGameDlls; *p; ++p)
+        if (!fileExists(dir + "/" + *p)) miss.push_back(*p);
+    return miss;
+}
+
+int fetchGameDlls(const std::string& dir, std::vector<std::string>* copied, std::string* err) {
+    if (copied) copied->clear();
+    auto miss = missingGameDlls(dir);
+    if (miss.empty()) {
+        if (err) err->clear();
+        return 0;
+    }
+    std::set<std::string> want;
+    for (auto& m : miss) want.insert(toLower(m));
+    std::map<std::string, fs::path> found;
+    fs::path skip = strToPath(dir).lexically_normal();
+    fs::path root = skip.parent_path();
+    for (int up = 0; up < 4 && !root.empty() && found.size() < want.size(); up++) {
+        searchDlls(root, 3, want, found, skip);
+        if (root.parent_path() == root) break;
+        root = root.parent_path();
+    }
+    int n = 0;
+    std::string left;
+    for (auto& m : miss) {
+        auto it = found.find(toLower(m));
+        if (it == found.end()) {
+            if (!left.empty()) left += ", ";
+            left += m;
+            continue;
+        }
+        std::string src = pathToStr(it->second);
+        std::string dstName = pathToStr(it->second.filename()); // оригинальный регистр
+        std::string cerr;
+        if (copyFileTo(src, dir + "/" + dstName, &cerr)) {
+            if (copied) copied->push_back(dstName);
+            n++;
+        } else {
+            if (!left.empty()) left += ", ";
+            left += m;
+        }
+    }
+    if (err) *err = left; // что так и не нашлось
+    return n;
 }
 
 bool launch(std::string* err) {

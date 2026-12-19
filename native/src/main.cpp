@@ -18,7 +18,10 @@
 #include "runtimes.hpp"
 #include "ui.hpp"
 
+#include <filesystem>
+
 using namespace sg;
+namespace fs = std::filesystem;
 
 static void setEnvVar(const char* k, const char* v) {
 #ifdef _WIN32
@@ -131,6 +134,34 @@ static int selftest(bool netTest) {
         CHECK(got.find("game.exe") != std::string::npos, "pickExe явный exe");
         got = game::pickExe(tmp + "_nope", "", &err);
         CHECK(got.empty() && !err.empty(), "pickExe ошибка на несуществующей папке");
+    }
+
+    // 6б. игровые библиотеки: missing + автопоиск в пакете
+    {
+        std::string pkg = instanceDir() + "/t_pkg";
+        std::string gdir = pkg + "/Game";
+        std::error_code ec;
+        fs::remove_all(strToPath(pkg), ec); // чистый старт — прошлый прогон мог оставить dll
+        mkDir(pkg);
+        mkDir(gdir);
+        auto miss = game::missingGameDlls(gdir);
+        CHECK(miss.size() == 7, "missingGameDlls: все 7 dll отсутствуют");
+        mkDir(pkg + "/redist");
+        for (const char* n : {"xmem.dll", "d3d12_xs.dll", "xg_xs.dll", "XCRDAPI.dll", "chad.dll",
+                              "xapu.dll", "AcpHal.dll"})
+            writeFileText(pkg + "/redist/" + n, "stub", nullptr);
+        std::vector<std::string> copied;
+        std::string ferr;
+        int n = game::fetchGameDlls(gdir, &copied, &ferr);
+        CHECK(n == 7 && ferr.empty(), "fetchGameDlls нашёл и скопировал все 7");
+        CHECK(game::missingGameDlls(gdir).empty(), "после fetch недостающих нет");
+        CHECK(game::fetchGameDlls(gdir, &copied, &ferr) == 0, "fetchGameDlls идемпотентен");
+        // свежая папка с одной dll — недостающих ровно 6
+        std::string g2 = pkg + "/Game2";
+        mkDir(g2);
+        writeFileText(g2 + "/xmem.dll", "stub", nullptr);
+        miss = game::missingGameDlls(g2);
+        CHECK(miss.size() == 6, "missingGameDlls считает по одной");
     }
 
     // 7. дефолт профиля 3050

@@ -478,6 +478,37 @@ void screenGame() {
             game::stop();
             logLine(LogLevel::Warn, "остановка по кнопке пользователя");
         } else {
+            // игровые библиотеки (xmem, d3d12_xs, ...) — автопоиск по пакету рядом с Game
+            bool block = false;
+            if (!target.empty()) {
+                std::string exeDirG = pathToStr(strToPath(target).parent_path());
+                auto miss = game::missingGameDlls(exeDirG);
+                if (!miss.empty()) {
+                    std::vector<std::string> got;
+                    std::string ferr;
+                    int n = game::fetchGameDlls(exeDirG, &got, &ferr);
+                    if (n > 0) {
+                        std::string j;
+                        for (auto& gn : got) j += (j.empty() ? "" : ", ") + gn;
+                        logLine(LogLevel::Ok, "подтянул dll из пакета: " + j);
+                        toast("Библиотеки найдены",
+                              std::to_string(n) + " dll скопировано рядом с exe");
+                    }
+                    miss = game::missingGameDlls(exeDirG);
+                    if (!miss.empty()) {
+                        std::string j;
+                        for (auto& m : miss) j += (j.empty() ? "" : ", ") + m;
+                        g_launchErr = "нет dll: " + j;
+                        logLine(LogLevel::Err, "игре не хватает: " + j +
+                                                   " — эти dll лежат в пакете игры (папка рядом "
+                                                   "с Game); положи их рядом с exe");
+                        toast("Запуск прерван",
+                              "нет " + std::to_string(miss.size()) + " dll — смотри журнал");
+                        block = true;
+                    }
+                }
+            }
+            if (!block) {
             // конфиг на диск ДО запуска — launch() читает конфиг с диска
             std::string serr;
             if (!cfgSave(g_cfg, &serr))
@@ -492,8 +523,9 @@ void screenGame() {
                 g_launchErr.clear();
                 toast("Запуск", "пошёл — батя смотрит");
             }
-        }
-    }
+            } // if (!block)
+        }     // else: запуск
+    }         // кнопка
     float stx = x + 330;
     if (run) {
         drawText(stx, y + 4, "ИГРА ИДЁТ", C_OK, 1.3f);
@@ -529,16 +561,20 @@ void screenGame() {
             }
         }
         bool dataOk = fs::exists(strToPath(dataRoot()));
+        std::string exeDirG =
+            target.empty() ? g_cfg.gameDir : pathToStr(strToPath(target).parent_path());
+        bool dllOk = game::missingGameDlls(exeDirG).empty();
         struct Check {
             bool ok;
             const char* t;
-        } checks[] = {{folderOk, "папка"}, {exeOk, "exe найден"}, {rtOk, "рантаймы"},
-                      {dataOk, "данные и лок"}};
+        } checks[] = {{folderOk, "папка"},        {exeOk, "exe найден"},
+                      {rtOk, "рантаймы"},         {dataOk, "данные и лок"},
+                      {dllOk, "библиотеки игры"}};
         float cx = x;
         for (auto& c : checks) {
             fillRect(cx, y + 3, 10, 10, c.ok ? C_OK : C_ERR);
             drawText(cx + 18, y, c.t, c.ok ? C_TEXT : C_ERR);
-            cx += 210;
+            cx += 190;
         }
     }
     y += 42;
