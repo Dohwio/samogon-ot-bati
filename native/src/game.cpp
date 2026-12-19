@@ -19,6 +19,7 @@
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <dxgi.h>
 #include <tlhelp32.h>
 #else
 #include <signal.h>
@@ -202,6 +203,47 @@ std::string pickExe(const std::string& dir, const std::string& want, std::string
     return dir + "/" + exes[0];
 }
 
+// окно и возраст процесса (для state() и health-check)
+void procWindowAge(int64_t pid, bool* win, int64_t* age) {
+    *win = false;
+    *age = -1;
+#ifdef _WIN32
+    HANDLE hp = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, (DWORD)pid);
+    if (!hp) return;
+    FILETIME c{}, e{}, k{}, u{};
+    if (GetProcessTimes(hp, &c, &e, &k, &u)) {
+        ULARGE_INTEGER cr, now;
+        cr.LowPart = c.dwLowDateTime;
+        cr.HighPart = c.dwHighDateTime;
+        GetSystemTimeAsFileTime((FILETIME*)&now);
+        if (now.QuadPart > cr.QuadPart) *age = int64_t((now.QuadPart - cr.QuadPart) / 10000);
+    }
+    CloseHandle(hp);
+    struct Scan {
+        DWORD pid;
+        bool real;
+    } s{(DWORD)pid, false};
+    EnumWindows(
+        [](HWND w, LPARAM lp) -> BOOL {
+            auto* sc = (Scan*)lp;
+            DWORD p = 0;
+            GetWindowThreadProcessId(w, &p);
+            if (p != sc->pid || !IsWindowVisible(w)) return TRUE;
+            wchar_t cls[64] = L"";
+            GetClassNameW(w, cls, 64);
+            if (wcscmp(cls, L"#32770") != 0) { // не диалог ошибок
+                sc->real = true;
+                return FALSE;
+            }
+            return TRUE;
+        },
+        (LPARAM)&s);
+    *win = s.real;
+#else
+    *win = true; // на linux проверку окна не делаем
+#endif
+}
+
 State state() {
     State s;
     std::lock_guard<std::mutex> lk(g_mu);
@@ -220,6 +262,7 @@ State state() {
     s.lastExit = g_lastExit.load();
     s.hadExit = g_hadExit.load();
     s.exe = g_exe;
+    if (alive) procWindowAge(pid, &s.hasWindow, &s.ageMs);
     return s;
 }
 
@@ -426,35 +469,8 @@ ProcHealth inspectProc(int64_t pid, const std::string& target, const std::string
     if (QueryFullProcessImageNameW(hp, 0, buf, &n)) ppath = utf8FromWide(buf);
     h.ours = ppath.empty() || iequals(ppath, target) ||
              (!runner.empty() && iequals(ppath, runner));
-    FILETIME c{}, e{}, k{}, u{};
-    if (GetProcessTimes(hp, &c, &e, &k, &u)) {
-        ULARGE_INTEGER cr, now;
-        cr.LowPart = c.dwLowDateTime;
-        cr.HighPart = c.dwHighDateTime;
-        GetSystemTimeAsFileTime((FILETIME*)&now);
-        if (now.QuadPart > cr.QuadPart) h.ageMs = int64_t((now.QuadPart - cr.QuadPart) / 10000);
-    }
     CloseHandle(hp);
-    struct Scan {
-        DWORD pid;
-        bool real;
-    } s{(DWORD)pid, false};
-    EnumWindows(
-        [](HWND w, LPARAM lp) -> BOOL {
-            auto* sc = (Scan*)lp;
-            DWORD p = 0;
-            GetWindowThreadProcessId(w, &p);
-            if (p != sc->pid || !IsWindowVisible(w)) return TRUE;
-            wchar_t cls[64] = L"";
-            GetClassNameW(w, cls, 64);
-            if (wcscmp(cls, L"#32770") != 0) { // не диалог ошибок
-                sc->real = true;
-                return FALSE;
-            }
-            return TRUE;
-        },
-        (LPARAM)&s);
-    h.hasWindow = s.real;
+    procWindowAge(pid, &h.hasWindow, &h.ageMs);
 #else
     (void)target;
     (void)runner;
@@ -490,6 +506,180 @@ void revealWindow(int64_t pid) {
     }
 #else
     (void)pid;
+#endif
+}
+
+// ================= графика: наши q*-настройки -> переменные LARP_* =================
+// ground truth (исходники VODKA): env выигрывает у settings.ini, значения — из
+// crates/larp-game/src/settings.rs. Пустое значение = не ставить (оставить как в игре).
+namespace {
+std::string sGet(const nlohmann::json& S, const char* k) {
+    if (!S.is_object() || !S.contains(k)) return "";
+    const auto& v = S[k];
+    try {
+        if (v.is_string()) return v.get<std::string>();
+        if (v.is_boolean()) return v.get<bool>() ? "true" : "false";
+        if (v.is_number()) {
+            double d = v.get<double>();
+            if (d == double(int64_t(d))) return std::to_string(int64_t(d));
+            return std::to_string(d);
+        }
+    } catch (...) {
+    }
+    return "";
+}
+void envPut(std::vector<std::pair<std::string, std::string>>& out, const char* k,
+            const std::string& v) {
+    if (!v.empty()) out.push_back({k, v});
+}
+} // namespace
+
+std::vector<std::pair<std::string, std::string>> larpEnv(const Config& c) {
+    std::vector<std::pair<std::string, std::string>> out;
+    nlohmann::json S = nlohmann::json::object();
+    try {
+        if (c.extra.contains("settings") && c.extra["settings"].is_object())
+            S = c.extra["settings"];
+    } catch (...) {
+    }
+
+    // апскейлер: «DLSS 5 · Качество» -> LARP_UPSCALER=dlss LARP_UPSCALER_SCALE=quality
+    std::string up = sGet(S, "qUpscale");
+    if (!up.empty()) {
+        std::string scaler, mode;
+        if (up.find("DLSS") != std::string::npos) {
+            scaler = "dlss";
+            if (up.find("Баланс") != std::string::npos) mode = "balanced";
+            else if (up.find("Производ") != std::string::npos) mode = "performance";
+            else mode = "quality";
+        } else if (up.find("FSR") != std::string::npos) {
+            scaler = "fsr";
+            mode = "quality";
+        } else if (up.find("XeSS") != std::string::npos) {
+            scaler = "xess";
+            mode = "quality";
+        } else if (up.find("Нативн") != std::string::npos) {
+            scaler = "off"; // настоящее нативное разрешение
+        }
+        envPut(out, "LARP_UPSCALER", scaler);
+        if (!mode.empty()) envPut(out, "LARP_UPSCALER_SCALE", mode);
+    }
+
+    // MFG: qFgMul «Выкл»/2x/3x/4x (× из старого формата нормализуем)
+    std::string fg = sGet(S, "qFgMul");
+    if (fg == "2×") fg = "2x";
+    if (fg == "3×") fg = "3x";
+    if (fg == "4×") fg = "4x";
+    if (fg == "Выкл" || fg == "off" || fg == "0") {
+        envPut(out, "LARP_FRAME_GENERATION", "off");
+    } else if (fg == "2x" || fg == "3x" || fg == "4x") {
+        envPut(out, "LARP_FRAME_GENERATION", fg);
+        envPut(out, "LARP_FRAME_GENERATOR", "dlss"); // MFG-unlocker: DLSS-FG на RTX 20/30/40
+    }
+
+    // разрешение вывода qRes (0=1080p, 0.7=1440p, 1.6=4K — из UI-подписей)
+    std::string res = sGet(S, "qRes");
+    if (res == "0") envPut(out, "LARP_RESOLUTION", "1920x1080");
+    else if (res == "0.7") envPut(out, "LARP_RESOLUTION", "2560x1440");
+    else if (res == "1.6") envPut(out, "LARP_RESOLUTION", "3840x2160");
+
+    // лимит FPS qCap: валидные значения слоя 20/30/40/60/120; прочее — не ставим
+    std::string cap = sGet(S, "qCap");
+    if (cap == "20" || cap == "30" || cap == "40" || cap == "60" || cap == "120")
+        envPut(out, "LARP_FRAME_RATE", cap);
+
+    // окно qDisplay
+    std::string dm = sGet(S, "qDisplay");
+    if (dm == "Оконное" || dm == "windowed") envPut(out, "LARP_DISPLAY_MODE", "windowed");
+    else if (dm == "Без окна" || dm == "borderless")
+        envPut(out, "LARP_DISPLAY_MODE", "borderless");
+
+    // HDR qHdr
+    std::string hd = sGet(S, "qHdr");
+    if (hd == "Вкл" || hd == "on") envPut(out, "LARP_HDR", "on");
+    else if (hd == "Выкл" || hd == "off") envPut(out, "LARP_HDR", "off");
+
+    // NVIDIA Reflex qReflex
+    std::string rf = sGet(S, "qReflex");
+    if (rf == "On" || rf == "on") envPut(out, "LARP_REFLEX", "on");
+    else if (rf == "Boost" || rf == "boost") envPut(out, "LARP_REFLEX", "boost");
+    else if (rf == "Выкл" || rf == "off") envPut(out, "LARP_REFLEX", "off");
+
+    // текстуры qTex
+    std::string tx = sGet(S, "qTex");
+    if (tx == "Полные" || tx == "full") envPut(out, "LARP_TEXTURE_DETAIL", "full");
+    else if (tx == "−1 уровень" || tx == "1 level down")
+        envPut(out, "LARP_TEXTURE_DETAIL", "1 level down");
+    else if (tx == "−2 уровня" || tx == "2 levels down")
+        envPut(out, "LARP_TEXTURE_DETAIL", "2 levels down");
+
+    return out;
+}
+
+std::string larpEnvSummary(const Config& c) {
+    auto evs = larpEnv(c);
+    if (evs.empty()) return "как в игре (без переопределений)";
+    std::string out;
+    for (size_t i = 0; i < evs.size(); i++) {
+        std::string k = evs[i].first;
+        if (k.rfind("LARP_", 0) == 0) k = k.substr(5);
+        if (i) out += " · ";
+        out += k + "=" + evs[i].second;
+    }
+    return out;
+}
+
+// авто-поиск папки игры: корни дисков, один уровень вглубь, только известные exe игры
+std::string autoFindGameDir() {
+#ifdef _WIN32
+    const char* gameExes[] = {"game_scarlett_master.exe", "gta6.exe", "gtavi.exe", "gta-vi.exe",
+                              "game_scarlett.exe"};
+    wchar_t buf[512];
+    DWORD n = GetLogicalDriveStringsW(511, buf);
+    if (!n || n >= 512) return "";
+    std::string skip[2] = {exeDir(), dataRoot()};
+    for (wchar_t* d = buf; *d; d += wcslen(d) + 1) {
+        std::string root = utf8FromWide(d);
+        std::error_code ec;
+        for (auto& e : fs::directory_iterator(strToPath(root), ec)) {
+            if (!e.is_directory(ec)) continue;
+            std::string p = pathToStr(e.path());
+            std::string low = toLower(p);
+            if (low.find("\\windows") != std::string::npos) continue;
+            if (!skip[0].empty() && low.find(toLower(skip[0])) != std::string::npos) continue;
+            if (!skip[1].empty() && low.find(toLower(skip[1])) != std::string::npos) continue;
+            for (auto* g : gameExes)
+                if (fileExists(p + "/" + g)) return p;
+        }
+    }
+    return "";
+#else
+    return "";
+#endif
+}
+
+// видеопамять в МБ: DXGI адаптеры (только аппаратные)
+int detectVramMb() {
+#ifdef _WIN32
+    IDXGIFactory1* f = nullptr;
+    if (FAILED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), (void**)&f)) || !f) return 0;
+    int best = 0;
+    for (UINT i = 0;; i++) {
+        IDXGIAdapter1* a = nullptr;
+        if (f->EnumAdapters1(i, &a) == DXGI_ERROR_NOT_FOUND) break;
+        if (a) {
+            DXGI_ADAPTER_DESC1 d{};
+            if (a->GetDesc1(&d) == S_OK && !(d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE)) {
+                int mb = int(d.DedicatedVideoMemory >> 20);
+                if (mb > best) best = mb;
+            }
+            a->Release();
+        }
+    }
+    f->Release();
+    return best;
+#else
+    return 0;
 #endif
 }
 
@@ -618,9 +808,15 @@ bool launch(std::string* err) {
     // 4) запуск
     // завершаем наблюдение за прошлым процессом ДО захвата мьютекса (иначе join под локом — deadlock)
     if (g_watch.joinable()) g_watch.join();
+    auto larpEvs = larpEnv(c); // наши q*-настройки -> LARP_* (иначе настройки мертвы)
+    if (!larpEvs.empty())
+        logLine(LogLevel::Info, "графика → игра: " + larpEnvSummary(c));
 #ifdef _WIN32
     std::wstring wcmd;
     std::wstring wdir;
+    // графика из конфига -> env (наследуется CreateProcess; и для раннера, и напрямую)
+    for (auto& [k, v] : larpEvs)
+        SetEnvironmentVariableW(wideFromUtf8(k).c_str(), wideFromUtf8(v).c_str());
     if (!runner.empty()) {
         // CLI как у VODKA: <runner> run "<exe>" --execute --console series-s
         wcmd = L"\"" + wideFromUtf8(runner) + L"\" run \"" + wideFromUtf8(target) +
@@ -655,6 +851,12 @@ bool launch(std::string* err) {
         si.hStdInput = nullptr;
         si.hStdOutput = hOut;
         si.hStdError = hOut;
+        if (!larpEvs.empty()) { // что именно применено — видно в логе запуска
+            std::string el;
+            for (auto& [k, v] : larpEvs) el += "[env] " + k + "=" + v + "\n";
+            DWORD wr = 0;
+            WriteFile(hOut, el.data(), (DWORD)el.size(), &wr, nullptr);
+        }
     }
     PROCESS_INFORMATION pi{};
     BOOL ok = CreateProcessW(nullptr, wcmd.data(), nullptr, nullptr, FALSE,
@@ -684,6 +886,12 @@ bool launch(std::string* err) {
         setP("LARP_DLSS_PATH", runtimesRoot() + "/dlss");
         setP("LARP_STREAMLINE_DIR", runtimesRoot() + "/streamline");
         setP("LARP_FSR_PATH", runtimesRoot() + "/fsr");
+        for (auto& [k, v] : larpEvs) setenv(k.c_str(), v.c_str(), 0);
+        if (!larpEvs.empty()) {
+            std::string el;
+            for (auto& [k, v] : larpEvs) el += "[env] " + k + "=" + v + "\n";
+            fputs(el.c_str(), stdout);
+        }
         if (!runner.empty())
             execl(runner.c_str(), runner.c_str(), "run", target.c_str(), "--execute", "--console",
                   "series-s", (char*)nullptr);

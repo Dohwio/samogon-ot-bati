@@ -17,7 +17,7 @@ MINIZ_C  := miniz miniz_tdef miniz_tinfl miniz_zip
 # динамическая линковка: рядом лежат SDL3.dll + libc++.dll + libunwind.dll
 WIN_LIBS := -L$(SDLLIB)/lib -lSDL3 \
   -lwinhttp -lshell32 -lole32 -luuid -lgdi32 -luser32 -lwinmm -limm32 \
-  -loleaut32 -lversion -lsetupapi -lhid -lcfgmgr32 -lws2_32 -lntdll
+  -loleaut32 -lversion -lsetupapi -lhid -lcfgmgr32 -lws2_32 -lntdll -ldxgi
 
 .PHONY: all win linux clean
 

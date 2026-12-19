@@ -31,7 +31,7 @@ static void setEnvVar(const char* k, const char* v) {
 #endif
 }
 
-static const char* VER = "2.0.0";
+static const char* VER = "2.2.0";
 
 // ================= selftest: ноль багов — проверяем всё локально =================
 static int g_fail = 0;
@@ -93,6 +93,57 @@ static int selftest(bool netTest) {
                   d.extra["settings"].value("qFgMul", "") != "",
               "settings на месте");
         CHECK(d.extra["settings"].value("qCap", "") == "60", "дефолт 3050: cap 60");
+    }
+
+    // 4б. графика: q* -> LARP_* (настройки не должны быть мёртвыми!)
+    {
+        Config c;
+        c.extra["settings"] = nlohmann::json::object();
+        auto& S = c.extra["settings"];
+        auto has = [](const std::vector<std::pair<std::string, std::string>>& e, const char* k,
+                      const char* v) {
+            for (auto& p : e)
+                if (p.first == k && p.second == v) return true;
+            return false;
+        };
+        CHECK(game::larpEnv(c).empty(), "larpEnv: пустые настройки = ничего не навязываем");
+
+        S["qUpscale"] = "DLSS 5 · Баланс";
+        S["qFgMul"] = "2x";
+        S["qRes"] = "0";
+        S["qCap"] = "60";
+        S["qDisplay"] = "Оконное";
+        S["qHdr"] = "Вкл";
+        S["qReflex"] = "Boost";
+        S["qTex"] = "−1 уровень";
+        auto e = game::larpEnv(c);
+        CHECK(has(e, "LARP_UPSCALER", "dlss") && has(e, "LARP_UPSCALER_SCALE", "balanced"),
+              "larpEnv: DLSS Баланс -> dlss+balanced");
+        CHECK(has(e, "LARP_FRAME_GENERATION", "2x") && has(e, "LARP_FRAME_GENERATOR", "dlss"),
+              "larpEnv: MFG 2x -> frame_generation=2x + generator=dlss");
+        CHECK(has(e, "LARP_RESOLUTION", "1920x1080"), "larpEnv: qRes 0 -> 1920x1080");
+        CHECK(has(e, "LARP_FRAME_RATE", "60"), "larpEnv: cap 60");
+        CHECK(has(e, "LARP_DISPLAY_MODE", "windowed"), "larpEnv: оконный режим");
+        CHECK(has(e, "LARP_HDR", "on") && has(e, "LARP_REFLEX", "boost"),
+              "larpEnv: HDR on + Reflex boost");
+        CHECK(has(e, "LARP_TEXTURE_DETAIL", "1 level down"), "larpEnv: текстуры -1");
+        CHECK(!game::larpEnvSummary(c).empty(), "larpEnvSummary непустая");
+
+        S["qUpscale"] = "Нативное разрешение";
+        S["qFgMul"] = "Выкл";
+        S["qCap"] = "90"; // не из списка слоя — не навязываем
+        e = game::larpEnv(c);
+        CHECK(has(e, "LARP_UPSCALER", "off") && has(e, "LARP_FRAME_GENERATION", "off"),
+              "larpEnv: натив + FG выкл");
+        bool cap90 = false;
+        for (auto& p : e)
+            if (p.first == "LARP_FRAME_RATE") cap90 = true;
+        CHECK(!cap90, "larpEnv: cap 90 не навязывается");
+
+        CHECK(game::detectVramMb() >= 0, "detectVramMb не падает");
+#ifndef _WIN32
+        CHECK(game::autoFindGameDir().empty(), "autoFindGameDir на linux пуст");
+#endif
     }
 
     // 5. zip roundtrip (miniz)
@@ -338,6 +389,39 @@ int main(int argc, char** argv) {
         return 3;
     }
     cfgMigrateLegacy();
+
+    // авто-настройка первого запуска: найти папку игры и подстроить профиль под VRAM
+    {
+        Config c = cfgLoad();
+        bool dirty = false;
+        if (!c.extra.contains("settings") || !c.extra["settings"].is_object()) {
+            c.extra["settings"] = defaultSettings3050();
+            dirty = true;
+        }
+        auto& S = c.extra["settings"];
+        if (c.gameDir.empty()) {
+            std::string found = game::autoFindGameDir();
+            if (!found.empty()) {
+                c.gameDir = found;
+                dirty = true;
+                logLine(LogLevel::Ok, "папка игры найдена автоматически: " + found);
+            }
+        }
+        if (!S.value("hwTuned", false)) {
+            int vram = game::detectVramMb();
+            if (vram > 0) {
+                logLine(LogLevel::Info, "видеопамять: " + std::to_string(vram) + " МБ");
+                if (vram <= 8192 && S.value("qUpscale", "") == "DLSS 5 · Качество") {
+                    S["qUpscale"] = "DLSS 5 · Баланс"; // 8 ГБ: бережём память (1% low)
+                    logLine(LogLevel::Ok, "профиль под 8 ГБ: DLSS Баланс");
+                }
+            }
+            S["hwTuned"] = true;
+            dirty = true;
+        }
+        if (dirty && !cfgSave(c, nullptr))
+            logLine(LogLevel::Warn, "авто-настройка: конфиг не записался");
+    }
 
     int rc = 0;
     if (wantSelftest) {

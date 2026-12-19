@@ -36,7 +36,7 @@ namespace {
 
 constexpr int W = 1280, H = 800;
 constexpr int SIDEBAR = 208;
-constexpr const char* VERSION = "2.1.0";
+constexpr const char* VERSION = "2.2.0";
 
 // палитра (батина золотая)
 constexpr SDL_FColor C_BG{0.051f, 0.059f, 0.071f, 1};
@@ -447,9 +447,9 @@ void screenGame() {
     y += 152;
 
     // ——— карточка2: быстрая графика (как Play в VODKA) ———
-    fillRect(x, y, 968, 120, C_PANEL);
-    frameRect(x, y, 968, 120, C_LINE);
-    drawText(x + 16, y + 12, "БЫСТРАЯ ГРАФИКА · сохраняется само, применяется при запуске", C_DIM);
+    fillRect(x, y, 968, 172, C_PANEL);
+    frameRect(x, y, 968, 172, C_LINE);
+    drawText(x + 16, y + 12, "БЫСТРАЯ ГРАФИКА · сохраняется само, применяется при запуске (LARP_*)", C_DIM);
     if (!g_cfg.extra.contains("settings") || !g_cfg.extra["settings"].is_object())
         g_cfg.extra["settings"] = nlohmann::json::object();
     auto& S = g_cfg.extra["settings"];
@@ -493,7 +493,43 @@ void screenGame() {
         S["copyRt"] = copyRt;
         g_dirty = true;
     }
-    y += 136;
+
+    // ——— строка2: разрешение / лимит FPS / окно / HDR / Reflex (всё уходит в LARP_*) ———
+    drawText(x + 16, y + 100, "Разрешение", C_TEXT);
+    {
+        std::vector<std::string> items = {"1920 x 1080", "2560 x 1440", "3840 x 2160"};
+        std::vector<std::string> vals = {"0", "0.7", "1.6"};
+        std::string cur =
+            S.contains("qRes") && S["qRes"].is_string() ? S["qRes"].get<std::string>() : "0";
+        int idx = 0;
+        for (int i = 0; i < int(vals.size()); i++)
+            if (vals[i] == cur) idx = i;
+        if (combo(x + 16, y + 122, 200, items, &idx, 112)) {
+            S["qRes"] = vals[idx];
+            g_dirty = true;
+        }
+    }
+    auto qrow = [&](float cx, float cw, const char* label, const std::vector<std::string>& items,
+                    const char* key, const char* dflt, int cid) {
+        drawText(cx, y + 100, label, C_TEXT);
+        std::string cur = S.contains(key) && S[key].is_string() ? S[key].get<std::string>() : dflt;
+        bool found = false;
+        for (auto& it : items)
+            if (it == cur) found = true;
+        if (!found) cur = dflt; // старые/чужие значения -> «Авто»/дефолт
+        int idx = 0;
+        for (int i = 0; i < int(items.size()); i++)
+            if (items[i] == cur) idx = i;
+        if (combo(cx, y + 122, cw, items, &idx, cid)) {
+            S[key] = items[idx];
+            g_dirty = true;
+        }
+    };
+    qrow(x + 232, 130, "Лимит FPS", {"30", "60", "120", "Авто"}, "qCap", "60", 113);
+    qrow(x + 386, 160, "Окно", {"Авто", "Без окна", "Оконное"}, "qDisplay", "Авто", 114);
+    qrow(x + 566, 120, "HDR", {"Авто", "Выкл", "Вкл"}, "qHdr", "Авто", 115);
+    qrow(x + 716, 140, "Reflex", {"Авто", "Выкл", "On", "Boost"}, "qReflex", "Авто", 116);
+    y += 188;
 
     // ——— запуск ———
     g_gst = game::state();
@@ -560,6 +596,14 @@ void screenGame() {
     if (run) {
         drawText(stx, y + 4, "ИГРА ИДЁТ", C_OK, 1.3f);
         drawText(stx, y + 30, "pid " + std::to_string(g_gst.pid) + " · " + g_gst.exe, C_DIM);
+        // честный статус окна: «типа запустило но не видно» больше не невидимо
+        if (g_gst.hasWindow) {
+            drawText(stx, y + 52, "окно найдено", C_OK);
+        } else if (g_gst.ageMs > 15000) {
+            drawText(stx, y + 52, "окно НЕ появилось >15 с — launch.log", C_ERR);
+        } else {
+            drawText(stx, y + 52, "окно: процесс стартует…", C_DIM);
+        }
     } else if (g_gst.hadExit) {
         std::string dec = decodeExit(g_gst.lastExit);
         drawText(stx, y + 4, "код выхода " + std::to_string(g_gst.lastExit),
@@ -621,8 +665,8 @@ void screenGame() {
     // ——— журнал запуска ———
     drawText(x, y, "ЖУРНАЛ ЗАПУСКА", C_DIM);
     y += 22;
-    fillRect(x, y, 968, 150, C_PANEL);
-    auto tail = logTail(6);
+    fillRect(x, y, 968, 132, C_PANEL);
+    auto tail = logTail(5);
     float ly = y + 12;
     for (auto& [lv, msg] : tail) {
         SDL_FColor c = C_TEXT;
@@ -632,7 +676,7 @@ void screenGame() {
         drawText(x + 14, ly, msg, c);
         ly += 22;
     }
-    y += 166;
+    y += 148;
     drawText(x, y, "Данные: " + dataRoot(), C_DIM);
     drawText(x, y + 18, "Рантаймы: " + runtimesRoot(), C_DIM);
     drawText(x, y + 36, "Конфиг: " + configPath(), C_DIM);
@@ -823,11 +867,17 @@ void screenSettings() {
     drawText(x, y, "Лимит FPS", C_DIM);
     y += 22;
     {
-        std::vector<std::string> items = {"60", "90", "120", "Без лимита"};
+        std::vector<std::string> items = {"30", "60", "120", "Авто"};
         std::string cur = gets("qCap", "60");
         int idx = 0;
-        for (int i = 0; i < int(items.size()); i++)
-            if (items[i] == cur) idx = i;
+        bool found = false;
+        for (int i = 0; i < int(items.size()); i++) {
+            if (items[i] == cur) {
+                idx = i;
+                found = true;
+            }
+        }
+        if (!found) idx = 3; // старые «90»/«Без лимита» -> Авто
         if (combo(x, y, 320, items, &idx, 104)) sets("qCap", items[idx]);
     }
     y += 44;
@@ -870,9 +920,41 @@ void screenSettings() {
     if (checkbox(x, y, "Копировать рантаймы в папку игры", &v)) setb("copyRt", v);
     y += 44;
 
-    // колонка2 — слайдеры
+    // колонка2 — окно/HDR/Reflex/текстуры (уходят в LARP_* при запуске) + слайдеры
     float x2 = x + 470;
     float y2 = 84;
+    drawText(x2, y2, "Железо", C_DIM);
+    y2 += 26;
+    {
+        struct Row {
+            const char* label;
+            const char* key;
+            const char* dflt;
+            std::vector<std::string> items;
+            int id;
+        };
+        // Окно/HDR/Reflex — на карточке «Игра»; здесь то, чего там нет
+        std::vector<Row> rows = {
+            {"Детализация текстур", "qTex", "Авто",
+             {"Авто", "Полные", "−1 уровень", "−2 уровня"}, 304},
+        };
+        for (auto& r : rows) {
+            drawText(x2, y2, r.label, C_DIM);
+            y2 += 22;
+            std::string cur = gets(r.key, r.dflt);
+            int idx = 0;
+            bool found = false;
+            for (int i = 0; i < int(r.items.size()); i++)
+                if (r.items[i] == cur) {
+                    idx = i;
+                    found = true;
+                }
+            if (!found) idx = 0;
+            if (combo(x2, y2, 300, r.items, &idx, r.id)) sets(r.key, r.items[idx]);
+            y2 += 44;
+        }
+    }
+    y2 += 6;
     drawText(x2, y2, "До мелочей", C_DIM);
     y2 += 26;
     auto getS = [&](const char* k, const char* dv) -> std::string {

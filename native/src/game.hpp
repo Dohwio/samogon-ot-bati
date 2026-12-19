@@ -2,7 +2,10 @@
 #pragma once
 #include <cstdint>
 #include <string>
+#include <utility>
 #include <vector>
+
+#include "core.hpp"
 
 namespace sg::game {
 
@@ -31,8 +34,21 @@ struct State {
     int64_t lastExit = 0;
     bool hadExit = false;
     std::string exe;
+    bool hasWindow = false; // у живого процесса есть настоящее окно
+    int64_t ageMs = -1;     // возраст процесса (-1 нет данных)
 };
 State state();
+
+// ---------- графика: наши q*-настройки -> переменные LARP_* (env выигрывает у settings.ini) ----------
+// чистая функция (тестируется в selftest); пусто — ничего не менять
+std::vector<std::pair<std::string, std::string>> larpEnv(const Config& c);
+// человекочитаемая сводка для журнала: "DLSS quality · MFG 2x · 1920x1080 · cap 60"
+std::string larpEnvSummary(const Config& c);
+
+// авто-поиск папки игры (корни логических дисков,1 уровень вглубь); "" — не найдено
+std::string autoFindGameDir();
+// видеопамять в МБ (Windows/DXGI); 0 — неизвестно
+int detectVramMb();
 
 // ---------- сейвы VODKA ----------
 struct SaveSrc {
