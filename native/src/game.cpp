@@ -385,6 +385,84 @@ std::string runnerLabel(const std::string& runner) {
     return pathToStr(strToPath(runner).filename());
 }
 
+// убить дерево процессов (Windows: taskkill /T /F)
+void killTreePid(int64_t p) {
+#ifdef _WIN32
+    if (p <= 0) return;
+    std::string cmd = "taskkill /PID " + std::to_string(p) + " /T /F";
+    STARTUPINFOW siw{};
+    PROCESS_INFORMATION pi{};
+    std::wstring wcmd = wideFromUtf8(cmd);
+    if (CreateProcessW(nullptr, wcmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr,
+                       nullptr, &siw, &pi)) {
+        WaitForSingleObject(pi.hProcess, 5000);
+        CloseHandle(pi.hProcess);
+        CloseHandle(pi.hThread);
+    }
+#else
+    if (p > 0) kill(pid_t(p), SIGTERM);
+#endif
+}
+
+// здоровье уже запущенного процесса: наш ли путь, есть ли НАСТОЯЩЕЕ окно (не диалог
+// ошибок), возраст. Нужно, чтобы не «подхватывать» зомби от прошлых попыток.
+struct ProcHealth {
+    bool ours = false;
+    bool hasWindow = false;
+    int64_t ageMs = -1;
+};
+ProcHealth inspectProc(int64_t pid, const std::string& target, const std::string& runner) {
+    ProcHealth h;
+#ifdef _WIN32
+    HANDLE hp = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, (DWORD)pid);
+    if (!hp) {
+        h.ours = true; // нет доступа — доверяем (как раньше)
+        return h;
+    }
+    wchar_t buf[MAX_PATH];
+    DWORD n = MAX_PATH;
+    std::string ppath;
+    if (QueryFullProcessImageNameW(hp, 0, buf, &n)) ppath = utf8FromWide(buf);
+    h.ours = ppath.empty() || iequals(ppath, target) ||
+             (!runner.empty() && iequals(ppath, runner));
+    FILETIME c{}, e{}, k{}, u{};
+    if (GetProcessTimes(hp, &c, &e, &k, &u)) {
+        ULARGE_INTEGER cr, now;
+        cr.LowPart = c.dwLowDateTime;
+        cr.HighPart = c.dwHighDateTime;
+        GetSystemTimeAsFileTime((FILETIME*)&now);
+        if (now.QuadPart > cr.QuadPart) h.ageMs = int64_t((now.QuadPart - cr.QuadPart) / 10000);
+    }
+    CloseHandle(hp);
+    struct Scan {
+        DWORD pid;
+        bool real;
+    } s{(DWORD)pid, false};
+    EnumWindows(
+        [](HWND w, LPARAM lp) -> BOOL {
+            auto* sc = (Scan*)lp;
+            DWORD p = 0;
+            GetWindowThreadProcessId(w, &p);
+            if (p != sc->pid || !IsWindowVisible(w)) return TRUE;
+            wchar_t cls[64] = L"";
+            GetClassNameW(w, cls, 64);
+            if (wcscmp(cls, L"#32770") != 0) { // не диалог ошибок
+                sc->real = true;
+                return FALSE;
+            }
+            return TRUE;
+        },
+        (LPARAM)&s);
+    h.hasWindow = s.real;
+#else
+    (void)target;
+    (void)runner;
+    h.ours = true;
+    h.hasWindow = true; // на linux проверку окна не делаем — аттач как раньше
+#endif
+    return h;
+}
+
 bool launch(std::string* err) {
     Config c = cfgLoad();
     if (c.gameDir.empty()) {
@@ -435,22 +513,39 @@ bool launch(std::string* err) {
         if (n > 0) logLine(LogLevel::Info, msg);
     }
 
-    // 3) если уже крутится процесс с этим exe (или с раннером) — приаттачиваемся
+    // 3) уже запущен? Сначала проверяем здоровье: путь наш, есть настоящее окно,
+    //    возраст. Зомби от прошлых попыток (нет окна, старый) — убиваем и идём дальше.
     std::string exeName = pathToStr(strToPath(target).filename());
     int64_t otherPid = 0;
     bool att = findProcessByName(exeName, &otherPid);
     if (!att && !runner.empty())
         att = findProcessByName(pathToStr(strToPath(runner).filename()), &otherPid);
     if (att) {
-        std::lock_guard<std::mutex> lk(g_mu);
-        g_running = true;
-        g_owned = false;
-        g_pid = otherPid;
-        g_exe = exeName;
-        g_hadExit = false;
-        logLine(LogLevel::Warn, exeName + " уже запущен (pid " + std::to_string(otherPid) +
-                                    ") — лаунчер подхватил процесс");
-        return true;
+        ProcHealth h = inspectProc(otherPid, target, runner);
+        bool zombie = h.ours && !h.hasWindow && h.ageMs > 20000; // старше20с и окна нет
+        if (h.ours && !zombie) {
+            std::lock_guard<std::mutex> lk(g_mu);
+            g_running = true;
+            g_owned = false;
+            g_pid = otherPid;
+            g_exe = exeName;
+            g_hadExit = false;
+            logLine(LogLevel::Ok, exeName + " уже запущен (pid " + std::to_string(otherPid) +
+                                      (h.hasWindow ? ") — подхватил: окно есть"
+                                                   : ") — подхватил: процесс молодой, окно ещё нет"));
+            return true;
+        }
+        if (zombie) {
+            logLine(LogLevel::Warn, "зомби: pid " + std::to_string(otherPid) +
+                                        " живёт " + std::to_string(h.ageMs / 1000) +
+                                        "с без окна — убиваю и запускаю заново");
+            killTreePid(otherPid);
+        } else if (!h.ours) {
+            logLine(LogLevel::Warn,
+                    "другая копия игры (" + std::to_string(otherPid) +
+                        ") — не трогаю, запускаю свою");
+        }
+        // идём дальше — свежий запуск
     }
 
     // 3б) запуск напрямую — Xbox-dll обязаны быть рядом с exe (раннер их не требует)
