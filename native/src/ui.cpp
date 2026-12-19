@@ -5,8 +5,11 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <mutex>
 #include <thread>
 
@@ -14,6 +17,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <shlobj.h>
+#include <shellapi.h>
 #endif
 
 #include "core.hpp"
@@ -23,6 +27,8 @@
 
 #define STB_TRUETYPE_IMPLEMENTATION
 #include "stb_truetype.h"
+
+namespace fs = std::filesystem;
 
 namespace sg::ui {
 
@@ -89,7 +95,7 @@ struct Toast {
 };
 std::vector<Toast> g_toasts;
 
-int g_tab = 0; // 0 игра,1 рантаймы,2 настройки,3 сейвы,4 журнал
+int g_tab = 0; // 0 игра,1 рантаймы,2 сейвы,3 моды,4 настройки,5 журнал
 
 // состояние рантаймов UI
 struct RtUi {
@@ -217,8 +223,29 @@ void drawText(float x, float y, const std::string& s, const SDL_FColor& c, float
 // ============ виджеты ============
 
 void toast(const std::string& a, const std::string& b = "", Uint64 ms = 3500) {
+    // дедупликация: одинаковые тосты обновляют срок, а не копятся стопкой
+    for (auto& t : g_toasts) {
+        if (t.a == a && t.b == b) {
+            t.until = SDL_GetTicks() + ms;
+            return;
+        }
+    }
     g_toasts.push_back({a, b, SDL_GetTicks() + ms});
-    if (g_toasts.size() > 4) g_toasts.erase(g_toasts.begin());
+    if (g_toasts.size() > 3) g_toasts.erase(g_toasts.begin());
+}
+
+// открыть папку в проводнике (кнопка «Открыть папку» в VODKA)
+void openFolder(const std::string& p) {
+    if (p.empty()) {
+        toast("Папка не указана", "сначала выбери папку игры");
+        return;
+    }
+#ifdef _WIN32
+    ShellExecuteW(nullptr, L"open", wideFromUtf8(p).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+#else
+    std::string cmd = "xdg-open '" + p + "' >/dev/null 2>&1 &";
+    if (std::system(cmd.c_str()) != 0) toast("Не открылось", p);
+#endif
 }
 
 bool button(float x, float y, float w, float h, const std::string& label, bool primary = false,
@@ -359,13 +386,16 @@ bool field(float x, float y, float w, std::string* s, int id) {
 // ============ экраны ============
 
 void screenGame() {
-    float x = SIDEBAR + 32, y = 40;
+    float x = SIDEBAR + 32, y = 36;
     drawText(x, y, "ИГРА", C_GOLD, 1.6f);
-    y += 44;
-    drawText(x, y, "Папка с игрой", C_DIM);
-    y += 22;
-    field(x, y, 720, &g_cfg.gameDir, 1);
-    if (button(x + 736, y - 1, 130, 34, "Обзор...")) {
+    y += 54;
+
+    // ——— карточка1: папка с игрой ———
+    fillRect(x, y, 968, 118, C_PANEL);
+    frameRect(x, y, 968, 118, C_LINE);
+    drawText(x + 16, y + 12, "ПАПКА С ИГРОЙ", C_DIM);
+    field(x + 16, y + 38, 776, &g_cfg.gameDir, 1);
+    if (button(x + 808, y + 37, 144, 34, "Обзор...")) {
         std::string p = browseFolder();
         if (!p.empty()) {
             g_cfg.gameDir = p;
@@ -374,27 +404,85 @@ void screenGame() {
             logLine(LogLevel::Info, "папка игры: " + p);
         }
     }
-    y += 46;
-
     std::string perr;
     std::string target = game::pickExe(g_cfg.gameDir, g_cfg.exe, &perr);
+    float sy = y + 86;
     if (!target.empty()) {
-        drawText(x, y, "Найден exe: ", C_DIM);
-        drawText(x + textWidth("Найден exe: "), y, target, C_OK);
+        fillRect(x + 16, sy + 3, 10, 10, C_OK);
+        drawText(x + 34, sy, "exe найден: ", C_DIM);
+        drawText(x + 34 + textWidth("exe найден: "), sy, target, C_OK);
     } else if (!g_cfg.gameDir.empty()) {
-        drawText(x, y, perr, C_ERR);
+        fillRect(x + 16, sy + 3, 10, 10, C_ERR);
+        drawText(x + 34, sy, perr, C_ERR);
     } else {
-        drawText(x, y, "Укажи папку — лаунчер сам найдёт vodka.exe / GTA6.exe", C_DIM);
+        fillRect(x + 16, sy + 3, 10, 10, C_ACC);
+        drawText(x + 34, sy,
+                 "укажи папку — лаунчер сам найдёт vodka.exe / game_scarlett_master.exe", C_DIM);
     }
-    y += 34;
+    y += 134;
 
+    // ——— карточка2: быстрая графика (как Play в VODKA) ———
+    fillRect(x, y, 968, 120, C_PANEL);
+    frameRect(x, y, 968, 120, C_LINE);
+    drawText(x + 16, y + 12, "БЫСТРАЯ ГРАФИКА · сохраняется само, применяется при запуске", C_DIM);
+    if (!g_cfg.extra.contains("settings") || !g_cfg.extra["settings"].is_object())
+        g_cfg.extra["settings"] = nlohmann::json::object();
+    auto& S = g_cfg.extra["settings"];
+    drawText(x + 16, y + 42, "Апскейлер", C_TEXT);
+    {
+        std::vector<std::string> items = {"DLSS 5 · Качество", "DLSS 5 · Баланс",
+                                          "DLSS 5 · Производительность", "FSR 3 · Качество",
+                                          "XeSS 3 · Качество", "Нативное разрешение"};
+        std::string cur = S.contains("qUpscale") && S["qUpscale"].is_string()
+                              ? S["qUpscale"].get<std::string>()
+                              : "DLSS 5 · Качество";
+        int idx = 0;
+        for (int i = 0; i < int(items.size()); i++)
+            if (items[i] == cur) idx = i;
+        if (combo(x + 16, y + 64, 340, items, &idx, 110)) {
+            S["qUpscale"] = items[idx];
+            g_dirty = true;
+        }
+    }
+    drawText(x + 396, y + 42, "Генерация кадров (MFG)", C_TEXT);
+    {
+        std::vector<std::string> items = {"Выкл", "2x", "3x", "4x"};
+        std::string cur = S.contains("qFgMul") && S["qFgMul"].is_string()
+                              ? S["qFgMul"].get<std::string>()
+                              : "2x";
+        if (cur == "2×") cur = "2x";
+        if (cur == "3×") cur = "3x";
+        if (cur == "4×") cur = "4x";
+        int idx = 1;
+        for (int i = 0; i < int(items.size()); i++)
+            if (items[i] == cur) idx = i;
+        if (combo(x + 396, y + 64, 150, items, &idx, 111)) {
+            S["qFgMul"] = items[idx];
+            g_dirty = true;
+        }
+    }
+    drawText(x + 590, y + 42, "При запуске", C_TEXT);
+    bool copyRt = true;
+    if (S.contains("copyRt") && S["copyRt"].is_boolean()) copyRt = S["copyRt"].get<bool>();
+    if (checkbox(x + 590, y + 68, "Копировать рантаймы (DLSS/MFG) в папку игры", &copyRt)) {
+        S["copyRt"] = copyRt;
+        g_dirty = true;
+    }
+    y += 136;
+
+    // ——— запуск ———
     g_gst = game::state();
     bool run = g_gst.running;
-    if (button(x, y, 260, 52, run ? "ОСТАНОВИТЬ" : "ЗАПУСТИТЬ ИГРУ", !run, run)) {
+    if (button(x, y, 300, 56, run ? "ОСТАНОВИТЬ ИГРУ" : "ЗАПУСТИТЬ ИГРУ", !run, run)) {
         if (run) {
             game::stop();
             logLine(LogLevel::Warn, "остановка по кнопке пользователя");
         } else {
+            // конфиг на диск ДО запуска — launch() читает конфиг с диска
+            std::string serr;
+            if (!cfgSave(g_cfg, &serr))
+                logLine(LogLevel::Warn, "автосейв перед запуском: " + serr);
+            g_dirty = false;
             std::string err;
             if (!game::launch(&err)) {
                 g_launchErr = err;
@@ -406,52 +494,76 @@ void screenGame() {
             }
         }
     }
-    x += 280;
+    float stx = x + 330;
     if (run) {
-        drawText(x, y + 6, "RUNNING", C_OK, 1.3f);
-        drawText(x, y + 30, "pid " + std::to_string(g_gst.pid) + " · " + g_gst.exe, C_DIM);
+        drawText(stx, y + 4, "ИГРА ИДЁТ", C_OK, 1.3f);
+        drawText(stx, y + 30, "pid " + std::to_string(g_gst.pid) + " · " + g_gst.exe, C_DIM);
     } else if (g_gst.hadExit) {
         std::string dec = decodeExit(g_gst.lastExit);
-        drawText(x, y + 6, "код выхода " + std::to_string(g_gst.lastExit),
-                 dec.empty() ? C_DIM : C_ERR, 1.1f);
-        if (!dec.empty()) drawText(x, y + 30, dec, C_WARN);
+        drawText(stx, y + 4, "код выхода " + std::to_string(g_gst.lastExit),
+                 dec.empty() ? C_DIM : C_ERR, 1.2f);
+        if (!dec.empty()) drawText(stx, y + 30, dec, C_WARN);
         if (!decodeExitFull(g_gst.lastExit).empty())
-            drawText(x, y + 52, decodeExitFull(g_gst.lastExit), C_DIM);
+            drawText(stx, y + 52, decodeExitFull(g_gst.lastExit), C_DIM);
     } else if (!g_launchErr.empty()) {
-        drawText(x, y + 6, g_launchErr, C_ERR);
+        drawText(stx, y + 4, g_launchErr, C_ERR, 1.1f);
+        drawText(stx, y + 30, "проверь папку и exe выше", C_DIM);
     } else {
-        drawText(x, y + 6, "не запущена", C_DIM, 1.1f);
+        drawText(stx, y + 16, "не запущена", C_DIM, 1.1f);
     }
-    x -= 280;
-    y += 80;
+    y += 76;
 
-    bool copyRt = true;
-    if (g_cfg.extra.contains("settings") && g_cfg.extra["settings"].contains("copyRt"))
-        copyRt = g_cfg.extra["settings"]["copyRt"].get<bool>();
-    if (checkbox(x, y, "Копировать рантаймы (DLSS/MFG) в папку игры при запуске", &copyRt)) {
-        g_cfg.extra["settings"]["copyRt"] = copyRt;
-        g_dirty = true;
+    // ——— чеклист готовности (readiness checks в VODKA) ———
+    drawText(x, y, "ГОТОВНОСТЬ К ЗАПУСКУ", C_DIM);
+    y += 24;
+    {
+        bool folderOk = !g_cfg.gameDir.empty() && fs::exists(strToPath(g_cfg.gameDir));
+        bool exeOk = !target.empty();
+        bool rtOk = false;
+        for (auto& it : rt::list()) {
+            std::vector<std::string> fl;
+            int64_t sz = 0;
+            if (rt::installed(it.id, &fl, &sz)) {
+                rtOk = true;
+                break;
+            }
+        }
+        bool dataOk = fs::exists(strToPath(dataRoot()));
+        struct Check {
+            bool ok;
+            const char* t;
+        } checks[] = {{folderOk, "папка"}, {exeOk, "exe найден"}, {rtOk, "рантаймы"},
+                      {dataOk, "данные и лок"}};
+        float cx = x;
+        for (auto& c : checks) {
+            fillRect(cx, y + 3, 10, 10, c.ok ? C_OK : C_ERR);
+            drawText(cx + 18, y, c.t, c.ok ? C_TEXT : C_ERR);
+            cx += 210;
+        }
     }
-    y += 34;
+    y += 42;
 
+    // ——— журнал запуска ———
     drawText(x, y, "ЖУРНАЛ ЗАПУСКА", C_DIM);
     y += 22;
-    fillRect(x, y, 900, 180, C_PANEL);
-    auto tail = logTail(8);
-    float ly = y + 10;
+    fillRect(x, y, 968, 150, C_PANEL);
+    auto tail = logTail(6);
+    float ly = y + 12;
     for (auto& [lv, msg] : tail) {
         SDL_FColor c = C_TEXT;
         if (lv == 1) c = C_OK;
         if (lv == 2) c = C_WARN;
         if (lv == 3) c = C_ERR;
-        drawText(x + 12, ly, msg, c);
-        ly += 20;
+        drawText(x + 14, ly, msg, c);
+        ly += 22;
     }
-    y += 196;
+    y += 166;
     drawText(x, y, "Данные: " + dataRoot(), C_DIM);
     drawText(x, y + 18, "Рантаймы: " + runtimesRoot(), C_DIM);
     drawText(x, y + 36, "Конфиг: " + configPath(), C_DIM);
 }
+
+
 
 void rtInstallOne(int i, bool alsoNext) {
     g_rt[i].busy = true;
@@ -763,6 +875,29 @@ void screenSaves() {
         if (game::restoreToGame(&err)) toast("Готово", "сейвы возвращены");
         else toast("Нечего возвращать", err);
     }
+    if (button(x + 600, y, 300, 38, "СОЗДАТЬ БЭКАП СЕЙВОВ")) {
+        auto srcs = game::scanSaves(g_cfg.gameDir);
+        if (srcs.empty()) {
+            toast("Нечего бэкапить", "сейвы не найдены");
+        } else {
+            std::string bdir = dataRoot() + "/backups/" + std::to_string(std::time(nullptr));
+            std::error_code ec;
+            fs::create_directories(strToPath(bdir), ec);
+            int ok = 0;
+            for (auto& s : srcs) {
+                std::string nm;
+                for (char c : s.label)
+                    nm += (std::isalnum((unsigned char)c) || c == ' ' || c == '-' || c == '_')
+                              ? c
+                              : '_';
+                fs::copy(strToPath(s.path), strToPath(bdir + "/" + nm),
+                         fs::copy_options::recursive | fs::copy_options::overwrite_existing, ec);
+                if (!ec) ok++;
+            }
+            logLine(LogLevel::Ok, "бэкап: " + std::to_string(ok) + " мест → " + bdir);
+            toast("Бэкап готов", std::to_string(ok) + " мест сохранено");
+        }
+    }
     y += 54;
     fillRect(x, y, 900, 300, C_PANEL);
     if (g_saves.empty()) {
@@ -798,6 +933,69 @@ void screenSaves() {
         std::string line;
         for (size_t i = 0; i < imported.size() && i < 4; i++) line += imported[i] + "  ";
         drawText(x + 360, y + 28, line, C_TEXT);
+    }
+}
+
+// ============ МОДЫ (как Mods в VODKA) ============
+
+std::vector<std::pair<std::string, uint64_t>> g_mods; // имя, размер
+bool g_modsDirty = true;
+
+void modsScan() {
+    g_mods.clear();
+    if (g_cfg.gameDir.empty() || !fs::exists(strToPath(g_cfg.gameDir))) return;
+    std::error_code ec;
+    for (auto& e : fs::directory_iterator(strToPath(g_cfg.gameDir), ec)) {
+        if (!e.is_regular_file(ec)) continue;
+        std::string ext = pathToStr(e.path().extension());
+        for (auto& c : ext) c = char(tolower((unsigned char)c));
+        if (ext == ".dll" || ext == ".asi")
+            g_mods.emplace_back(pathToStr(e.path().filename()), uint64_t(e.file_size(ec)));
+    }
+    std::sort(g_mods.begin(), g_mods.end());
+}
+
+void screenMods() {
+    float x = SIDEBAR + 32, y = 40;
+    drawText(x, y, "МОДЫ", C_GOLD, 1.6f);
+    y += 44;
+    drawText(x, y, "Моды (.dll / .asi) кладутся в папку игры рядом с exe — как в VODKA", C_DIM);
+    y += 34;
+    if (button(x, y, 260, 38, "ОТКРЫТЬ ПАПКУ ИГРЫ")) openFolder(g_cfg.gameDir);
+    if (button(x + 280, y, 220, 38, "ОБНОВИТЬ СПИСОК")) g_modsDirty = true;
+    if (!g_cfg.gameDir.empty())
+        drawText(x + 530, y + 10, g_cfg.gameDir, C_DIM);
+    y += 56;
+    if (g_modsDirty) {
+        modsScan();
+        g_modsDirty = false;
+    }
+    fillRect(x, y, 968, 480, C_PANEL);
+    if (g_cfg.gameDir.empty()) {
+        drawText(x + 20, y + 20, "Папка игры не указана — вернись на вкладку ИГРА.", C_DIM);
+    } else if (g_mods.empty()) {
+        drawText(x + 20, y + 20, "Модов нет. Скопируй .dll / .asi в папку игры и нажми", C_DIM);
+        drawText(x + 20, y + 44, "«ОБНОВИТЬ СПИСОК».", C_DIM);
+    } else {
+        float ly = y + 10;
+        int shown = 0;
+        for (auto& [name, sz] : g_mods) {
+            if (shown >= 9) break;
+            bool asi = name.size() > 4 && name.compare(name.size() - 4, 4, ".asi") == 0;
+            fillRect(x + 10, ly, 948, 44, C_SIDE);
+            fillRect(x + 10, ly, 4, 44, asi ? C_GOLD : C_ACC);
+            drawText(x + 28, ly + 6, name, C_TEXT, 1.1f);
+            drawText(x + 28, ly + 26, std::to_string(sz / 1048576) + "." +
+                                          std::to_string((sz % 1048576) / 104858) + " МБ",
+                     C_DIM);
+            drawText(x + 700, ly + 14, asi ? "ASI-мод" : "библиотека", asi ? C_GOLD : C_DIM);
+            ly += 50;
+            shown++;
+        }
+        if (int(g_mods.size()) > shown)
+            drawText(x + 20, ly + 6,
+                     "и ещё " + std::to_string(int(g_mods.size()) - shown) + " файл(ов)...",
+                     C_DIM);
     }
 }
 
@@ -1078,11 +1276,21 @@ int run() {
     int smokeFrames = 0;
     bool quit = false;
     while (!quit) {
-        if (smoke && ++smokeFrames > 150) quit = true;
+        if (smoke && ++smokeFrames > 150) {
+            if (getenv("SG_SHOT") != nullptr) {
+                SDL_Surface* shot = SDL_RenderReadPixels(g_ren, nullptr);
+                if (shot) {
+                    SDL_SaveBMP(shot, "screen.bmp");
+                    std::printf("скрин: screen.bmp\n");
+                    SDL_DestroySurface(shot);
+                }
+            }
+            quit = true;
+        }
         pumpEvents(&quit);
 
         // колесо над журналом
-        if (g_tab == 4 && g_wheel != 0 && g_mx > SIDEBAR) {
+        if (g_tab == 5 && g_wheel != 0 && g_mx > SIDEBAR) {
             g_logScroll -= g_wheel * 40;
             if (g_logScroll < 0) g_logScroll = 0;
             if (g_logScroll > g_logScrollMax) g_logScroll = float(g_logScrollMax);
@@ -1097,7 +1305,7 @@ int run() {
         drawText(24, 52, "OT BATI", C_GOLD, 1.5f);
         drawText(24, 82, "v" + std::string(VERSION), C_DIM);
 
-        const char* tabs[] = {"ИГРА", "РАНТАЙМЫ", "НАСТРОЙКИ", "СОХРАНЕНИЯ", "ЖУРНАЛ"};
+        const char* tabs[] = {"ИГРА", "РАНТАЙМЫ", "СОХРАНЕНИЯ", "МОДЫ", "НАСТРОЙКИ", "ЖУРНАЛ"};
         for (int i = 0; i < 5; i++) {
             float ty = 130 + i * 52;
             bool sel = g_tab == i;
@@ -1119,9 +1327,21 @@ int run() {
         switch (g_tab) {
         case 0: screenGame(); break;
         case 1: screenRuntimes(); break;
-        case 2: screenSettings(); break;
-        case 3: screenSaves(); break;
-        case 4: screenLog(); break;
+        case 2: screenSaves(); break;
+        case 3: screenMods(); break;
+        case 4: screenSettings(); break;
+        case 5: screenLog(); break;
+        }
+
+        // автосохранение конфига (как в VODKA — настройки сохраняются сами)
+        if (g_dirty) {
+            static Uint64 lastAutoSave = 0;
+            Uint64 nowTick = SDL_GetTicks();
+            if (nowTick - lastAutoSave > 700) {
+                lastAutoSave = nowTick;
+                std::string asErr;
+                if (cfgSave(g_cfg, &asErr)) g_dirty = false;
+            }
         }
 
         drawToasts();
