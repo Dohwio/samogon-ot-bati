@@ -16,3 +16,7 @@ dist/SAMOGON-OT-BATI-v2.0.0/
 runtimes/
 Setup.exe
 setup-test
+
+# артефакты сборки и дистрибутив
+build-setup/
+dist/
