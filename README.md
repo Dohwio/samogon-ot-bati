@@ -1,51 +1,72 @@
-# САМОГОН ОТ БАТИ · v1.2.0 «железная перегонка»
+# САМОГОН ОТ БАТИ · v2.0.0 «самогон на C++»
 
-Фанатский лаунчер-прототип в духе **VODKA** (автор — [skuza](https://github.com/skuza-oss)) для
-неофициального порта GTA VI. Не связан с Rockstar Games, Take-Two, NVIDIA или AMD.
+Фанатский лаунчер-прототип в духе **VODKA** ([skuza](https://github.com/skuza-oss))
+для неофициального порта GTA VI. Не связан с Rockstar Games, Take-Two, NVIDIA или AMD.
 
-## Возможности
+Полная переработка на **C++17 + SDL3** (нативное окно; на Windows рендер —
+Direct3D 12). Версия 1.x на Go+WebView2 остаётся в истории репозитория.
 
-- **Нативное окно** — WebView2, не браузер; ядро на Go, отдаёт API и страницу
-- **Реальные установщики рантаймов** — DLSS 310.9.16 и Frame Generation с официальных
-  NGX-серверов NVIDIA (SHA-256 ✓), Streamline, Agility SDK и DirectStorage с NuGet,
-  FSR3 signed bin от AMD, SDL3 с GitHub — всё в `%LOCALAPPDATA%\SAMOGON\runtimes`
-- **Генерация кадров 2× / 3× / 4×** — выбор MFG в быстрых настройках
-- **Профиль «RTX 3050 · стабильный»** — под i5-11400F + RTX 3050 8GB + 16GB RAM
-  + 16GB pagefile + 512GB SATA SSD: 1080p, DLSS Quality, MFG 2×, лимит 60, без RT
-- **Установка в AppData** — `УСТАНОВИТЬ.bat` или флаг `-install`: копия в
-  `%LOCALAPPDATA%\SAMOGON` + ярлыки на рабочий стол и в «Пуск»
-- **11 разделов настроек** (~130 контролов), авто-подгон по железу, FPS-бенч,
-  крепостной индикатор, профили, чек-листы, сводка сравнения с VODKA
+## Возможности v2.0.0
+
+- **Портативность**: распаковал — запустил. Рантаймы ставятся кнопками в
+  папку рядом с exe (`runtimes/`), данные — в `%LOCALAPPDATA%\app.dohwio.samogon`
+  (`instance/`, `.lock`-файлы). Установщик не нужен.
+- **Реальные установщики рантаймов** (7 шт.): DLSS 310.9.16 и Frame Generation
+  с NGX-серверов NVIDIA (SHA-256 ✓), Streamline, Agility SDK и DirectStorage с NuGet,
+  FSR3 signed bin от AMD, SDL3 с GitHub. Прогресс в реальном времени.
+- **Запуск игры по-водочному**: авто-выбор exe (vodka.exe → gta6.exe → ...),
+  запись config.json в папку игры, копирование DLSS/MFG dll, авто-подхват
+  уже запущенного процесса, расшифровка кодов выхода Windows
+  (0xC0000135 = нет DLL → подсказка про VC++ Redist).
+- **MFG 2x/3x/4x** и «настройки до мелочей»: пресет, разрешение, апскейлер,
+  лимит FPS, RT, Rain Fix, пул текстур, трафик, население, анисотропия, яркость.
+- **Профиль RTX 3050 по умолчанию** — под i5-11400F + RTX 3050 8GB + 16GB RAM
+  + 16GB pagefile + 512GB SATA SSD: 1080p, DLSS Quality, MFG 2x, cap 60, без RT,
+  текстуры 2048, трафик 40%, население 45%, предзагрузка геометрии.
+- **Импорт сейвов из VODKA**: скан AppData/Documents/папки игры,
+  копирование в `instance/saves`, возврат обратно.
+- **Сжатые шейдеры игрового пайплайна — HLSL** (`native/shaders/postfx.hlsl`:
+  тонмап ACES, виньетка, микро-резкость после DLSS — компилируется DXC,
+  подключается на стороне D3D12-игры).
+
+## Структура
+
+```
+native/                 C++/SDL3 ядро (это и есть лаунчер)
+  src/main.cpp          точка входа, selftest
+  src/core.*            пути, config, .lock, лог, SHA-256, коды выхода
+  src/net.*             WinHTTP (Windows) / curl (Linux-тесты)
+  src/runtimes.*        установщики рантаймов -> ./runtimes/<id>/
+  src/game.*            запуск/мониторинг, импорт сейвов
+  src/ui.*              SDL3 immediate-mode UI (шрифт stb_truetype)
+  shaders/postfx.hlsl   пост-эффекты игры (HLSL, D3D12)
+  third_party/          miniz, nlohmann/json, stb_truetype, DejaVu
+  Makefile              make win / make linux / selftest
+```
 
 ## Сборка
 
 ```bash
-go run ./tools/genicon                                   # иконка из cover.jpg
-go run github.com/josephspurrier/goversioninfo/cmd/goversioninfo@latest \
-  -icon icon.ico -application-icon icon.ico -manifest app.manifest \
-  -o rsrc_windows_amd64.syso versioninfo.json             # ресурсы Windows
-GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -ldflags "-s -w" \
-  -o samogon-ot-bati.exe .                                # exe
-```
+# зависимости (портативные тарболы, без установки в систему):
+#   llvm-mingw (x86_64-ucrt), SDL3-devel-3.4.22-mingw, SDL3 source (для linux-тестов)
+cd native
+make win     # -> samogon-ot-bati.exe (x86_64, Windows)
+make linux   # -> samogon-native (тесты в песочнице)
 
-Требования: Go 1.24+, на целевой машине — Windows 10/11 x64 с WebView2.
-
-## Запуск (разработка)
-
-```bash
-go run . -addr 127.0.0.1:7777    # ядро + страница
-go run . -install                # установка в AppData (Windows)
+./samogon-native --selftest            # 24 проверки, ожидается 0 провалов
+./samogon-native --selftest --net-test # + реальные скачивания (NuGet/SDL/NGX)
+SDL_VIDEODRIVER=dummy ./samogon-native --smoke  #150 кадров UI без экрана
 ```
 
 ## Дистрибутив
 
-См. `dist/` — архив в стиле VODKA: exe + `УСТАНОВИТЬ.bat` + `ИНСТРУКЦИЯ.txt`
-+ `SHA256SUMS.txt`. Игровые файлы не включены: нужна своя копия игры
-и слой совместимости `vodka.exe` из официальных релизов skuza-oss.
+`dist/SAMOGON-OT-BATI-v2.0.0-win64.zip`: exe + `SDL3.dll` + `libc++.dll` +
+`libunwind.dll` + `DejaVuSans.ttf` + `ЗАПУСТИТЬ.bat` + `ИНСТРУКЦИЯ.txt`
++ `LICENSE` + `SHA256SUMS.txt`. Игровые файлы не включены.
 
 ## Лицензия
 
-GPL-3.0 (см. `LICENSE`). Фанатский прототип; анти-стеалер: лаунчер не
-выгружает пользовательские файлы, сеть — только для установки рантаймов.
+GPL-3.0 (см. `LICENSE`). Фанатский прототип; анти-стеалер: сеть — только для
+установки рантаймов с официальных источников.
 
 — Батя.

@@ -1,0 +1,255 @@
+// САМОГОН ОТ БАТИ · точка входа C++/SDL3
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <vector>
+
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
+#include <unistd.h>
+#endif
+
+#include "core.hpp"
+#include "game.hpp"
+#include "miniz.h"
+#include "net.hpp"
+#include "runtimes.hpp"
+#include "ui.hpp"
+
+using namespace sg;
+
+static void setEnvVar(const char* k, const char* v) {
+#ifdef _WIN32
+    _putenv_s(k, v);
+#else
+    setenv(k, v, 1);
+#endif
+}
+
+static const char* VER = "2.0.0";
+
+// ================= selftest: ноль багов — проверяем всё локально =================
+static int g_fail = 0;
+#define CHECK(cond, name)                                              \
+    do {                                                               \
+        if (cond) {                                                    \
+            std::printf("[PASS] %s\n", name);                          \
+        } else {                                                       \
+            std::printf("[FAIL] %s\n", name);                          \
+            g_fail++;                                                  \
+        }                                                              \
+    } while (0)
+
+static int selftest(bool netTest) {
+    std::printf("=== SELFTEST v%s ===\n", VER);
+
+    // 1. SHA-256
+    CHECK(sha256Hex("") ==
+              "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "sha256 пустой строки");
+    CHECK(sha256Hex("abc") ==
+              "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+          "sha256 \"abc\"");
+
+    // 2. расшифровка кодов выхода
+    CHECK(decodeExit(3221225781) == "не найдена DLL", "код 3221225781 = 0xC0000135");
+    CHECK(decodeExit(3221225794).find("инициализац") != std::string::npos,
+          "код 3221225794 = 0xC0000142");
+    CHECK(decodeExitFull(126).find("VC++") != std::string::npos, "win32-126 подсказка VC++");
+
+    // 3. пути по ТЗ
+    CHECK(dataRoot().find("app.dohwio.samogon") != std::string::npos,
+          "dataRoot = .../app.dohwio.samogon");
+    CHECK(dirExists(instanceDir()), "instance/ создан");
+    CHECK(fileExists(dataRoot() + "/.lock"), "dataRoot/.lock существует");
+    CHECK(fileExists(instanceDir() + "/.lock"), "instance/.lock существует");
+    CHECK(runtimesRoot().find("/runtimes") != std::string::npos,
+          "рантаймы идут в папку exe (портативно)");
+    CHECK(pidAlive(int64_t(
+#ifdef _WIN32
+              GetCurrentProcessId()
+#else
+              getpid()
+#endif
+              )),
+          "pidAlive(свой pid)");
+
+    // 4. конфиг: запись/чтение
+    {
+        Config c;
+        c.gameDir = "C:/Games/GTA6";
+        c.exe = "vodka.exe";
+        c.extra["settings"] = defaultSettings3050();
+        c.extra["preset"] = "4.8";
+        CHECK(cfgSave(c, nullptr), "cfgSave");
+        Config d = cfgLoad();
+        CHECK(d.gameDir == c.gameDir && d.exe == c.exe && d.loaded, "cfgLoad раунд-трип");
+        CHECK(d.extra.contains("settings") &&
+                  d.extra["settings"].value("qFgMul", "") != "",
+              "settings на месте");
+        CHECK(d.extra["settings"].value("qCap", "") == "60", "дефолт 3050: cap 60");
+    }
+
+    // 5. zip roundtrip (miniz)
+    {
+        std::string zp = instanceDir() + "/t.zip";
+        mz_zip_archive z{};
+        mz_zip_writer_init_file(&z, zp.c_str(), 0);
+        const char* payload = "hello samogon";
+        mz_zip_writer_add_mem(&z, "dir/hello.txt", payload, strlen(payload), 0);
+        mz_zip_writer_finalize_archive(&z);
+        mz_zip_writer_end(&z);
+
+        std::string bytes;
+        CHECK(readFileText(zp, &bytes, nullptr), "zip записан");
+        mz_zip_archive r{};
+        bool ok = mz_zip_reader_init_mem(&r, bytes.data(), bytes.size(), 0);
+        int idx = ok ? (int)mz_zip_reader_locate_file(&r, "dir/hello.txt", nullptr, 0) : -1;
+        size_t sz = 0;
+        void* data = idx >= 0 ? mz_zip_reader_extract_to_heap(&r, idx, &sz, 0) : nullptr;
+        CHECK(data && sz == strlen(payload) &&
+                  memcmp(data, payload, sz) == 0,
+              "zip roundtrip (miniz writer+reader)");
+        if (data) mz_free(data);
+        if (ok) mz_zip_reader_end(&r);
+        std::remove(zp.c_str());
+    }
+
+    // 6. выбор exe
+    {
+        std::string tmp = instanceDir() + "/t_pick";
+        mkDir(tmp);
+        writeFileText(tmp + "/readme.txt", "x", nullptr);
+        writeFileText(tmp + "/game.exe", "MZ fake", nullptr);
+        writeFileText(tmp + "/vodka.exe", "MZ fake", nullptr);
+        std::string err;
+        std::string got = game::pickExe(tmp, "", &err);
+        CHECK(got.find("vodka.exe") != std::string::npos, "pickExe приоритет vodka.exe");
+        got = game::pickExe(tmp, "game.exe", &err);
+        CHECK(got.find("game.exe") != std::string::npos, "pickExe явный exe");
+        got = game::pickExe(tmp + "_nope", "", &err);
+        CHECK(got.empty() && !err.empty(), "pickExe ошибка на несуществующей папке");
+    }
+
+    // 7. дефолт профиля 3050
+    {
+        auto s = defaultSettings3050();
+        CHECK(s.value("qRes", "") == "0" && s.value("qPreset", "") == "4.8" &&
+                  s.value("qFgMul", "") == "2x" && s.value("gfxTexPool", "") == "2048",
+              "профиль RTX 3050: 1080p/high/2x/2048");
+    }
+
+    // 8. импорт сейвов VODKA (синтетическое дерево; на Windows подменяем LOCALAPPDATA)
+    {
+#ifdef _WIN32
+        std::string oldLad;
+        bool hadLad = GetEnvironmentVariableW(L"LOCALAPPDATA", nullptr, 0) > 0;
+        if (hadLad) {
+            wchar_t b[32768];
+            GetEnvironmentVariableW(L"LOCALAPPDATA", b, 32768);
+            oldLad = utf8FromWide(b);
+        }
+        std::string tmpHome = instanceDir() + "/t_home";
+        std::string vodkaDir = tmpHome + "/AppData/Local/app.skuza.vodka/saves";
+        mkDir(vodkaDir);
+        writeFileText(vodkaDir + "/slot1.dat", "SAVE1", nullptr);
+        setEnvVar("LOCALAPPDATA", (tmpHome + "/AppData/Local").c_str());
+#else
+        const char* oldHome = getenv("HOME");
+        std::string tmpHome = instanceDir() + "/t_home";
+        std::string vodkaDir = tmpHome + "/.local/share/app.skuza.vodka/saves";
+        mkDir(vodkaDir);
+        writeFileText(vodkaDir + "/slot1.dat", "SAVE1", nullptr);
+        setEnvVar("HOME", tmpHome.c_str());
+#endif
+        auto found = game::scanSaves("");
+        bool foundVodka = false;
+        for (auto& f : found)
+            if (f.path.find("vodka") != std::string::npos) foundVodka = true;
+        CHECK(foundVodka, "scanSaves находит app.skuza.vodka");
+        if (!found.empty()) {
+            game::SaveSrc pick = found[0];
+            for (auto& f : found)
+                if (f.path.find("vodka") != std::string::npos) pick = f;
+            std::string err;
+            bool ok = game::importSave(pick, &err);
+            CHECK(ok, "importSave копирует в instance/saves");
+            bool any = false;
+            for (auto& n : game::importedList())
+                if (n.find("vodka") != std::string::npos || n.find("saves") != std::string::npos)
+                    any = true;
+            CHECK(any, "importedList видит импорт");
+        }
+#ifdef _WIN32
+        if (hadLad) setEnvVar("LOCALAPPDATA", oldLad.c_str());
+#else
+        if (oldHome) setEnvVar("HOME", oldHome);
+#endif
+    }
+
+    // 9. сеть (по флагу): индекс NuGet + реальное скачивание SDL zip
+    if (netTest) {
+        std::string body, err;
+        bool ok = net::fetchText("https://api.nuget.org/v3-flatcontainer/"
+                                 "microsoft.direct3d.d3d12/index.json",
+                                 &body, &err);
+        bool hasVer = ok && body.find("1.621.0") != std::string::npos;
+        CHECK(hasVer, "NuGet index.json: версия 1.621.0 видна");
+
+        std::string tmp = instanceDir() + "/t_sdl.zip";
+        net::Progress pb = [](int, const std::string&) {};
+        ok = net::download(
+            "https://github.com/libsdl-org/SDL/releases/download/release-3.4.22/"
+            "SDL3-3.4.22-win32-x64.zip",
+            tmp, &pb, &err);
+        int64_t sz = ok ? fileSize(tmp) : -1;
+        CHECK(ok && sz > 1000000, "реальное скачивание SDL zip (>1 МБ)");
+        std::remove(tmp.c_str());
+
+        // SHA-256 sidecar DLSS (маленький запрос, без74 МБ)
+        std::string sha;
+        ok = net::fetchText(
+            "https://ngx.download.nvidia.com/257a0e72-47ec-4829-b73e-6edb796c1a71/org/"
+            "nvidia/team/ngx/models/dlss/versions/20318480/files/160_E658700.bin.sha256",
+            &sha, &err);
+        sha = trim(sha);
+        CHECK(ok && sha.size() == 64 && sha.find("858ccff9") == 0,
+              "NGX sha256 sidecar DLSS совпадает");
+    }
+
+    std::printf("=== SELFTEST: %s (%d провалов) ===\n", g_fail ? "ЕСТЬ ПРОБЛЕМЫ" : "ВСЁ ОК",
+                g_fail);
+    return g_fail ? 1 : 0;
+}
+
+int main(int argc, char** argv) {
+    bool wantSelftest = false, wantSmoke = false, wantNet = false;
+    for (int i = 1; i < argc; i++) {
+        if (!std::strcmp(argv[i], "--selftest")) wantSelftest = true;
+        else if (!std::strcmp(argv[i], "--smoke")) wantSmoke = true;
+        else if (!std::strcmp(argv[i], "--net-test")) wantNet = true;
+        else if (!std::strcmp(argv[i], "--version")) {
+            std::printf("samogon-ot-bati %s (C++/SDL3)\n", VER);
+            return 0;
+        }
+    }
+
+    std::string lerr;
+    if (!acquireLocks(&lerr)) {
+        std::fprintf(stderr, "%s\n", lerr.c_str());
+        return 3;
+    }
+    cfgMigrateLegacy();
+
+    int rc = 0;
+    if (wantSelftest) {
+        rc = selftest(wantNet);
+    } else {
+        if (wantSmoke) setEnvVar("SG_SMOKE", "1");
+        rc = ui::run();
+    }
+    releaseLocks();
+    return rc;
+}

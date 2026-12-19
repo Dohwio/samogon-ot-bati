@@ -1,0 +1,1029 @@
+// САМОГОН ОТ БАТИ · SDL3-оболочка: immediate-mode UI на SDL_Renderer
+#define SDL_MAIN_HANDLED
+#include <SDL3/SDL.h>
+#include <SDL3/SDL_main.h> // SDL_SetMainReady (SDL.h не включает его намеренно)
+
+#include <algorithm>
+#include <atomic>
+#include <cstdio>
+#include <cstring>
+#include <mutex>
+#include <thread>
+
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <shlobj.h>
+#endif
+
+#include "core.hpp"
+#include "game.hpp"
+#include "runtimes.hpp"
+#include "ui.hpp"
+
+#define STB_TRUETYPE_IMPLEMENTATION
+#include "stb_truetype.h"
+
+namespace sg::ui {
+
+namespace {
+
+constexpr int W = 1280, H = 800;
+constexpr int SIDEBAR = 208;
+constexpr const char* VERSION = "2.0.0";
+
+// палитра (батина золотая)
+constexpr SDL_FColor C_BG{0.051f, 0.059f, 0.071f, 1};
+constexpr SDL_FColor C_SIDE{0.071f, 0.078f, 0.090f, 1};
+constexpr SDL_FColor C_PANEL{0.090f, 0.102f, 0.122f, 1};
+constexpr SDL_FColor C_PANEL2{0.122f, 0.133f, 0.153f, 1};
+constexpr SDL_FColor C_LINE{0.196f, 0.212f, 0.235f, 1};
+constexpr SDL_FColor C_TEXT{0.910f, 0.902f, 0.890f, 1};
+constexpr SDL_FColor C_DIM{0.545f, 0.569f, 0.604f, 1};
+constexpr SDL_FColor C_GOLD{1.000f, 0.773f, 0.239f, 1};
+constexpr SDL_FColor C_OK{0.239f, 0.863f, 0.518f, 1};
+constexpr SDL_FColor C_ERR{1.000f, 0.322f, 0.322f, 1};
+constexpr SDL_FColor C_WARN{1.000f, 0.702f, 0.000f, 1};
+constexpr SDL_FColor C_ACC{0.176f, 0.196f, 0.235f, 1};
+
+SDL_Window* g_win = nullptr;
+SDL_Renderer* g_ren = nullptr;
+
+// шрифт
+constexpr int ATLAS = 1024;
+constexpr int FIRST_CP = 32, N_CP = 1075; // ASCII + кириллица + ё
+stbtt_bakedchar g_ch[N_CP];
+SDL_Texture* g_fontTex = nullptr;
+float g_px = 16.0f;
+
+// ввод
+float g_mx = 0, g_my = 0;
+bool g_down = false, g_click = false, g_clickRaw = false;
+float g_wheel = 0;
+int g_focus = 0; // 0 нет, 1 gameDir
+// нативный выбор папки
+std::string browseFolder() {
+#ifdef _WIN32
+    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    BROWSEINFOW bi{};
+    bi.lpszTitle = L"Выбери папку с игрой";
+    bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
+    LPITEMIDLIST pidl = SHBrowseForFolderW(&bi);
+    std::string out;
+    if (pidl) {
+        wchar_t buf[MAX_PATH] = {};
+        SHGetPathFromIDListW(pidl, buf);
+        out = utf8FromWide(buf);
+        CoTaskMemFree(pidl);
+    }
+    CoUninitialize();
+    return out;
+#else
+    return "";
+#endif
+}
+
+struct Toast {
+    std::string a, b;
+    Uint64 until;
+};
+std::vector<Toast> g_toasts;
+
+int g_tab = 0; // 0 игра,1 рантаймы,2 настройки,3 сейвы,4 журнал
+
+// состояние рантаймов UI
+struct RtUi {
+    std::atomic<int> pct{-1}; // -1 не начато
+    std::mutex mu;
+    std::string stage, err;
+    std::vector<std::string> files;
+    std::atomic<bool> busy{false};
+};
+RtUi g_rt[7];
+std::atomic<int> g_rtActive{-1};
+std::atomic<bool> g_rtAll{false};
+std::thread g_rtThread;
+
+// настройки (in-memory)
+Config g_cfg;
+bool g_dirty = false;
+std::string g_launchErr;
+game::State g_gst;
+std::vector<game::SaveSrc> g_saves;
+int g_saveSel = -1;
+float g_logScroll = 0;
+int g_logScrollMax = 0;
+
+// ============ низкоуровневая отрисовка ============
+
+void setColor(const SDL_FColor& c, float mul = 1.f) {
+    SDL_SetRenderDrawColor(g_ren, Uint8(c.r * 255 * mul), Uint8(c.g * 255 * mul),
+                           Uint8(c.b * 255 * mul), Uint8(c.a * 255));
+}
+void fillRect(float x, float y, float w, float h, const SDL_FColor& c) {
+    SDL_FRect r{x, y, w, h};
+    setColor(c);
+    SDL_RenderFillRect(g_ren, &r);
+}
+void frameRect(float x, float y, float w, float h, const SDL_FColor& c) {
+    SDL_FRect r{x, y, w, h};
+    setColor(c);
+    SDL_RenderRect(g_ren, &r);
+}
+bool inside(float x, float y, float w, float h) {
+    return g_mx >= x && g_mx < x + w && g_my >= y && g_my < y + h;
+}
+
+// UTF-8 -> вектор кодпоинтов
+std::vector<uint32_t> u8cps(const std::string& s) {
+    std::vector<uint32_t> v;
+    size_t i = 0;
+    while (i < s.size()) {
+        unsigned char c = (unsigned char)s[i];
+        uint32_t cp = c;
+        int len = 1;
+        if (c < 0x80) len = 1;
+        else if ((c & 0xE0) == 0xC0 && i + 1 < s.size()) {
+            cp = (c & 0x1F) << 6 | (s[i + 1] & 0x3F);
+            len = 2;
+        } else if ((c & 0xF0) == 0xE0 && i + 2 < s.size()) {
+            cp = (c & 0x0F) << 12 | ((s[i + 1] & 0x3F) << 6) | (s[i + 2] & 0x3F);
+            len = 3;
+        } else if ((c & 0xF8) == 0xF0 && i + 3 < s.size()) {
+            cp = (c & 0x07) << 18 | ((s[i + 1] & 0x3F) << 12) | ((s[i + 2] & 0x3F) << 6) |
+                 (s[i + 3] & 0x3F);
+            len = 4;
+        }
+        v.push_back(cp);
+        i += size_t(len);
+    }
+    return v;
+}
+
+float textWidth(const std::string& s, float scale = 1.f) {
+    float w = 0;
+    for (uint32_t cp : u8cps(s)) {
+        int idx = int(cp) - FIRST_CP;
+        if (idx < 0 || idx >= N_CP) idx = int('?') - FIRST_CP;
+        w += g_ch[idx].xadvance * scale;
+    }
+    return w;
+}
+
+void drawText(float x, float y, const std::string& s, const SDL_FColor& c, float scale = 1.f) {
+    // y — верх строки; базовая линия ≈ y + 13*scale
+    float penX = x, penY = y + 13.0f * scale;
+    auto cps = u8cps(s);
+    std::vector<SDL_Vertex> verts;
+    verts.reserve(cps.size() * 6);
+    for (uint32_t cp : cps) {
+        int idx = int(cp) - FIRST_CP;
+        if (idx < 0 || idx >= N_CP) idx = int('?') - FIRST_CP;
+        stbtt_aligned_quad q;
+        float sx = penX, sy = penY;
+        stbtt_GetBakedQuad(g_ch, ATLAS, ATLAS, idx, &penX, &penY, &q, 1);
+        if (scale != 1.f) {
+            auto sc = [&](float px, float py) {
+                return SDL_FPoint{sx + (px - sx) * scale, sy + (py - sy) * scale};
+            };
+            SDL_FPoint p0 = sc(q.x0, q.y0), p1 = sc(q.x1, q.y0), p2 = sc(q.x1, q.y1),
+                       p3 = sc(q.x0, q.y1);
+            // сдвигаем позицию карандаша с учётом масштаба
+            penX = sx + (penX - sx) * scale;
+            penY = sy + (penY - sy) * scale;
+            SDL_FPoint t0{q.x0 / ATLAS, q.y0 / ATLAS}, t1{q.x1 / ATLAS, q.y0 / ATLAS},
+                t2{q.x1 / ATLAS, q.y1 / ATLAS}, t3{q.x0 / ATLAS, q.y1 / ATLAS};
+            SDL_Vertex v[6] = {{p0, c, t0}, {p1, c, t1}, {p2, c, t2},
+                               {p0, c, t0}, {p2, c, t2}, {p3, c, t3}};
+            for (auto& vv : v) verts.push_back(vv);
+        } else {
+            SDL_FPoint p0{q.x0, q.y0}, p1{q.x1, q.y0}, p2{q.x1, q.y1}, p3{q.x0, q.y1};
+            SDL_FPoint t0{q.x0 / ATLAS, q.y0 / ATLAS}, t1{q.x1 / ATLAS, q.y0 / ATLAS},
+                t2{q.x1 / ATLAS, q.y1 / ATLAS}, t3{q.x0 / ATLAS, q.y1 / ATLAS};
+            SDL_Vertex v[6] = {{p0, c, t0}, {p1, c, t1}, {p2, c, t2},
+                               {p0, c, t0}, {p2, c, t2}, {p3, c, t3}};
+            for (auto& vv : v) verts.push_back(vv);
+        }
+    }
+    if (!verts.empty())
+        SDL_RenderGeometry(g_ren, g_fontTex, verts.data(), int(verts.size()), nullptr, 0);
+}
+
+// ============ виджеты ============
+
+void toast(const std::string& a, const std::string& b = "", Uint64 ms = 3500) {
+    g_toasts.push_back({a, b, SDL_GetTicks() + ms});
+    if (g_toasts.size() > 4) g_toasts.erase(g_toasts.begin());
+}
+
+bool button(float x, float y, float w, float h, const std::string& label, bool primary = false,
+            bool danger = false, bool enabled = true) {
+    bool hov = enabled && inside(x, y, w, h);
+    SDL_FColor bg = primary ? C_GOLD : C_PANEL2;
+    SDL_FColor fg = primary ? SDL_FColor{0.06f, 0.06f, 0.05f, 1} : C_TEXT;
+    if (danger) {
+        bg = C_ERR;
+        fg = {1, 1, 1, 1};
+    }
+    if (!enabled) {
+        bg = C_ACC;
+        fg = C_DIM;
+    } else if (hov) {
+        bg.r = std::min(1.f, bg.r * 1.15f + 0.03f);
+        bg.g = std::min(1.f, bg.g * 1.15f + 0.03f);
+        bg.b = std::min(1.f, bg.b * 1.15f + 0.03f);
+    }
+    fillRect(x, y, w, h, bg);
+    float tw = textWidth(label);
+    drawText(x + (w - tw) / 2, y + (h - 16) / 2, label, fg);
+    return enabled && hov && g_click;
+}
+
+bool checkbox(float x, float y, const std::string& label, bool* v) {
+    const float box = 18;
+    bool hov = inside(x, y, box + 10 + textWidth(label), box);
+    fillRect(x, y, box, box, *v ? C_GOLD : C_PANEL2);
+    if (*v) {
+        drawText(x + 4, y + 1, "v", {0.06f, 0.06f, 0.05f, 1});
+    }
+    frameRect(x, y, box, box, hov ? C_GOLD : C_LINE);
+    drawText(x + box + 10, y + 1, label, C_TEXT);
+    if (hov && g_click) {
+        *v = !*v;
+        return true;
+    }
+    return false;
+}
+
+// combo: открывается вниз, список поверх всего
+int g_openCombo = -1;
+float g_ocX, g_ocY, g_ocW, g_ocHX, g_ocHY, g_ocHW;
+int g_ocN = 0;
+bool combo(float x, float y, float w, const std::vector<std::string>& items, int* idx,
+           int id) {
+    bool hov = inside(x, y, w, 30);
+    fillRect(x, y, w, 30, hov ? C_ACC : C_PANEL2);
+    frameRect(x, y, w, 30, g_openCombo == id ? C_GOLD : C_LINE);
+    std::string cur = (*idx >= 0 && *idx < int(items.size())) ? items[*idx] : "-";
+    drawText(x + 10, y + 7, cur, C_TEXT);
+    drawText(x + w - 18, y + 7, "v", C_DIM);
+    bool clicked = hov && g_clickRaw;
+    if (clicked) {
+        if (g_openCombo == id) {
+            g_openCombo = -1;
+        } else {
+            g_openCombo = id;
+            g_ocX = x;
+            g_ocY = y + 32;
+            g_ocW = w;
+            g_ocHX = x;
+            g_ocHY = y;
+            g_ocHW = w;
+            g_ocN = int(items.size());
+        }
+    }
+    if (g_openCombo == id) {
+        float iy = g_ocY;
+        for (int i = 0; i < int(items.size()); i++) {
+            bool ih = inside(g_ocX, iy, g_ocW, 28);
+            fillRect(g_ocX, iy, g_ocW, 28, ih ? C_ACC : C_PANEL);
+            if (i == *idx) fillRect(g_ocX, iy, 3, 28, C_GOLD);
+            drawText(g_ocX + 10, iy + 6, items[i], ih ? C_GOLD : C_TEXT);
+            if (ih && g_clickRaw) {
+                *idx = i;
+                g_openCombo = -1;
+                return true;
+            }
+            iy += 28;
+        }
+    }
+    return false;
+}
+
+bool slider(float x, float y, float w, float* v, float lo, float hi, const std::string& fmt,
+            int id) {
+    const float h = 6;
+    float cy = y + 10;
+    bool hovTrack = inside(x, cy - 10, w, 26);
+    static int activeSlider = -1;
+    bool changed = false;
+    if (hovTrack && g_click) activeSlider = id;
+    if (!g_down) activeSlider = -1;
+    if (activeSlider == id) {
+        float t = (g_mx - x) / w;
+        if (t < 0) t = 0;
+        if (t > 1) t = 1;
+        float nv = lo + t * (hi - lo);
+        if (nv != *v) {
+            *v = nv;
+            changed = true;
+        }
+    }
+    fillRect(x, cy, w, h, C_ACC);
+    float t = (*v - lo) / (hi - lo);
+    fillRect(x, cy, w * t, h, C_GOLD);
+    fillRect(x + w * t - 4, cy - 4, 8, h + 8, activeSlider == id ? SDL_FColor{1, 1, 1, 1} : C_GOLD);
+    char buf[64];
+    // простая подстановка %d / %g
+    if (fmt.find("%d") != std::string::npos) {
+        std::snprintf(buf, sizeof(buf), fmt.c_str(), int(*v));
+    } else {
+        std::snprintf(buf, sizeof(buf), fmt.c_str(), double(*v));
+    }
+    drawText(x + w + 14, cy - 6, buf, C_TEXT);
+    return changed;
+}
+
+bool field(float x, float y, float w, std::string* s, int id) {
+    bool focused = g_focus == id;
+    fillRect(x, y, w, 32, C_PANEL2);
+    frameRect(x, y, w, 32, focused ? C_GOLD : (inside(x, y, w, 32) ? C_DIM : C_LINE));
+    std::string shown = *s;
+    // обрезка слева под ширину
+    float maxw = w - 16;
+    while (!shown.empty() && textWidth(shown) > maxw) shown.erase(shown.begin());
+    drawText(x + 8, y + 8, shown.empty() ? " " : shown, s->empty() ? C_DIM : C_TEXT);
+    if (g_click && inside(x, y, w, 32)) {
+        g_focus = id;
+        SDL_StartTextInput(g_win);
+        return false;
+    }
+    return false;
+}
+
+// ============ экраны ============
+
+void screenGame() {
+    float x = SIDEBAR + 32, y = 40;
+    drawText(x, y, "ИГРА", C_GOLD, 1.6f);
+    y += 44;
+    drawText(x, y, "Папка с игрой", C_DIM);
+    y += 22;
+    field(x, y, 720, &g_cfg.gameDir, 1);
+    if (button(x + 736, y - 1, 130, 34, "Обзор...")) {
+        std::string p = browseFolder();
+        if (!p.empty()) {
+            g_cfg.gameDir = p;
+            g_focus = 0;
+            g_dirty = true;
+            logLine(LogLevel::Info, "папка игры: " + p);
+        }
+    }
+    y += 46;
+
+    std::string perr;
+    std::string target = game::pickExe(g_cfg.gameDir, g_cfg.exe, &perr);
+    if (!target.empty()) {
+        drawText(x, y, "Найден exe: ", C_DIM);
+        drawText(x + textWidth("Найден exe: "), y, target, C_OK);
+    } else if (!g_cfg.gameDir.empty()) {
+        drawText(x, y, perr, C_ERR);
+    } else {
+        drawText(x, y, "Укажи папку — лаунчер сам найдёт vodka.exe / GTA6.exe", C_DIM);
+    }
+    y += 34;
+
+    g_gst = game::state();
+    bool run = g_gst.running;
+    if (button(x, y, 260, 52, run ? "ОСТАНОВИТЬ" : "ЗАПУСТИТЬ ИГРУ", !run, run)) {
+        if (run) {
+            game::stop();
+            logLine(LogLevel::Warn, "остановка по кнопке пользователя");
+        } else {
+            std::string err;
+            if (!game::launch(&err)) {
+                g_launchErr = err;
+                logLine(LogLevel::Err, "запуск: " + err);
+                toast("Запуск прерван", err);
+            } else {
+                g_launchErr.clear();
+                toast("Запуск", "пошёл — батя смотрит");
+            }
+        }
+    }
+    x += 280;
+    if (run) {
+        drawText(x, y + 6, "RUNNING", C_OK, 1.3f);
+        drawText(x, y + 30, "pid " + std::to_string(g_gst.pid) + " · " + g_gst.exe, C_DIM);
+    } else if (g_gst.hadExit) {
+        std::string dec = decodeExit(g_gst.lastExit);
+        drawText(x, y + 6, "код выхода " + std::to_string(g_gst.lastExit),
+                 dec.empty() ? C_DIM : C_ERR, 1.1f);
+        if (!dec.empty()) drawText(x, y + 30, dec, C_WARN);
+        if (!decodeExitFull(g_gst.lastExit).empty())
+            drawText(x, y + 52, decodeExitFull(g_gst.lastExit), C_DIM);
+    } else if (!g_launchErr.empty()) {
+        drawText(x, y + 6, g_launchErr, C_ERR);
+    } else {
+        drawText(x, y + 6, "не запущена", C_DIM, 1.1f);
+    }
+    x -= 280;
+    y += 80;
+
+    bool copyRt = true;
+    if (g_cfg.extra.contains("settings") && g_cfg.extra["settings"].contains("copyRt"))
+        copyRt = g_cfg.extra["settings"]["copyRt"].get<bool>();
+    if (checkbox(x, y, "Копировать рантаймы (DLSS/MFG) в папку игры при запуске", &copyRt)) {
+        g_cfg.extra["settings"]["copyRt"] = copyRt;
+        g_dirty = true;
+    }
+    y += 34;
+
+    drawText(x, y, "ЖУРНАЛ ЗАПУСКА", C_DIM);
+    y += 22;
+    fillRect(x, y, 900, 180, C_PANEL);
+    auto tail = logTail(8);
+    float ly = y + 10;
+    for (auto& [lv, msg] : tail) {
+        SDL_FColor c = C_TEXT;
+        if (lv == 1) c = C_OK;
+        if (lv == 2) c = C_WARN;
+        if (lv == 3) c = C_ERR;
+        drawText(x + 12, ly, msg, c);
+        ly += 20;
+    }
+    y += 196;
+    drawText(x, y, "Данные: " + dataRoot(), C_DIM);
+    drawText(x, y + 18, "Рантаймы: " + runtimesRoot(), C_DIM);
+    drawText(x, y + 36, "Конфиг: " + configPath(), C_DIM);
+}
+
+void rtInstallOne(int i, bool alsoNext) {
+    g_rt[i].busy = true;
+    g_rt[i].pct = 0;
+    g_rtActive = i;
+    {
+        std::lock_guard<std::mutex> lk(g_rt[i].mu);
+        g_rt[i].stage = "подключение";
+        g_rt[i].err.clear();
+        g_rt[i].files.clear();
+    }
+    net::Progress pb = [&](int pct, const std::string& stage) {
+        g_rt[i].pct = pct;
+        std::lock_guard<std::mutex> lk(g_rt[i].mu);
+        g_rt[i].stage = stage;
+    };
+    std::string err;
+    std::vector<std::string> files;
+    bool ok = rt::install(rt::list()[i].id, &pb, &err, &files);
+    {
+        std::lock_guard<std::mutex> lk(g_rt[i].mu);
+        g_rt[i].err = ok ? "" : err;
+        g_rt[i].files = files;
+    }
+    g_rt[i].busy = false;
+    g_rt[i].pct = ok ? 100 : -2;
+    logLine(ok ? LogLevel::Ok : LogLevel::Err,
+            rt::list()[i].name + (ok ? ": установлено (" + std::to_string(files.size()) + " файлов)"
+                                     : ": " + err));
+    if (ok) toast("Рантайм установлен", rt::list()[i].name);
+    else toast("Ошибка рантайма", err);
+    if (alsoNext) {
+        int n = int(rt::list().size());
+        for (int k = 1; k <= n; k++) {
+            int j = (i + k) % n;
+            std::vector<std::string> f2;
+            if (!rt::installed(rt::list()[j].id, &f2, nullptr)) {
+                rtInstallOne(j, true);
+                return;
+            }
+        }
+        g_rtAll = false;
+        g_rtActive = -1;
+        toast("Все рантаймы", "установлены");
+        return;
+    }
+    g_rtActive = -1;
+}
+
+void screenRuntimes() {
+    float x = SIDEBAR + 32, y = 40;
+    drawText(x, y, "РАНТАЙМЫ", C_GOLD, 1.6f);
+    y += 40;
+    drawText(x, y, "Реальные установщики: NVIDIA NGX, NuGet, GitHub · SHA-256 · папка: " +
+                       runtimesRoot(),
+             C_DIM);
+    y += 30;
+    auto list = rt::list();
+    if (button(x + 940, y - 46, 190, 34, g_rtAll ? "Идёт установка..." : "Установить все",
+               true, false, !g_rtAll && g_rtActive.load() < 0)) {
+        g_rtAll = true;
+        if (g_rtThread.joinable()) g_rtThread.detach();
+        g_rtThread = std::thread([] { rtInstallOne(0, true); });
+    }
+    for (int i = 0; i < int(list.size()); i++) {
+        fillRect(x, y, 1130, 64, C_PANEL);
+        drawText(x + 16, y + 10, list[i].name, C_TEXT, 1.1f);
+        drawText(x + 16, y + 34, list[i].version, C_DIM);
+        std::vector<std::string> files;
+        int64_t sz = 0;
+        bool inst = rt::installed(list[i].id, &files, &sz);
+        int pct = g_rt[i].pct.load();
+        bool busy = g_rt[i].busy.load();
+        if (busy) {
+            std::string stage;
+            {
+                std::lock_guard<std::mutex> lk(g_rt[i].mu);
+                stage = g_rt[i].stage;
+            }
+            drawText(x + 430, y + 10, stage, C_WARN);
+            fillRect(x + 430, y + 36, 420, 8, C_ACC);
+            int p = pct < 0 ? 0 : pct;
+            fillRect(x + 430, y + 36, 420 * p / 100.f, 8, C_GOLD);
+            char b[16];
+            std::snprintf(b, sizeof(b), "%d%%", p);
+            drawText(x + 862, y + 30, b, C_TEXT);
+        } else if (pct == -2) {
+            std::string err;
+            {
+                std::lock_guard<std::mutex> lk(g_rt[i].mu);
+                err = g_rt[i].err;
+            }
+            drawText(x + 430, y + 10, "ошибка: " + err, C_ERR);
+        } else if (inst) {
+            drawText(x + 430, y + 10, "установлено · " + std::to_string(sz / 1048576) + "." +
+                                           std::to_string((sz % 1048576) / 104858) + " МБ",
+                     C_OK);
+            drawText(x + 430, y + 32, files.empty() ? "" : files[0] +
+                       (files.size() > 1 ? " +" + std::to_string(files.size() - 1) : ""),
+                     C_DIM);
+        } else {
+            drawText(x + 430, y + 10, "не установлено", C_DIM);
+        }
+        bool anyBusy = g_rtActive.load() >= 0;
+        if (button(x + 1000, y + 14, 110, 36, inst ? "Проверить" : "Установить", !inst,
+                   false, !busy && !anyBusy)) {
+            if (inst) {
+                logLine(LogLevel::Ok, list[i].name + ": " + std::to_string(files.size()) +
+                                         " файлов, " + std::to_string(sz) + " байт — всё на месте");
+                toast("Проверка", list[i].name + " в порядке");
+            } else {
+                if (g_rtThread.joinable()) g_rtThread.detach();
+                g_rtThread = std::thread([i] { rtInstallOne(i, false); });
+            }
+        }
+        y += 72;
+    }
+}
+
+void screenSettings() {
+    float x = SIDEBAR + 32, y = 40;
+    drawText(x, y, "НАСТРОЙКИ", C_GOLD, 1.6f);
+    y += 44;
+    if (!g_cfg.extra.contains("settings")) g_cfg.extra["settings"] = nlohmann::json::object();
+    auto& S = g_cfg.extra["settings"];
+
+    auto gets = [&](const char* k, const char* dv) -> std::string {
+        if (!S.contains(k)) return dv;
+        if (S[k].is_string()) return S[k].get<std::string>();
+        if (S[k].is_boolean()) return S[k].get<bool>() ? "true" : "false";
+        if (S[k].is_number()) return std::to_string(S[k].get<double>());
+        return dv;
+    };
+    auto sets = [&](const char* k, const std::string& v) {
+        S[k] = v;
+        g_dirty = true;
+    };
+    auto setb = [&](const char* k, bool v) {
+        S[k] = v;
+        g_dirty = true;
+    };
+
+    // колонка1 — пресеты
+    drawText(x, y, "Пресет графики", C_DIM);
+    y += 22;
+    {
+        std::vector<std::string> items = {"3.1 · Низкий", "4.0 · Средний", "4.8 · Высокий",
+                                          "5.6 · Ультра"};
+        std::string cur = gets("qPreset", "4.8");
+        int idx = 0;
+        if (cur == "3.1") idx = 0;
+        else if (cur == "4.0") idx = 1;
+        else if (cur == "5.6") idx = 3;
+        else idx = 2;
+        if (combo(x, y, 320, items, &idx, 101))
+            sets("qPreset", std::vector<std::string>{"3.1", "4.0", "4.8", "5.6"}[idx]);
+    }
+    y += 44;
+    drawText(x, y, "Разрешение", C_DIM);
+    y += 22;
+    {
+        std::vector<std::string> items = {"1920 x 1080", "2560 x 1440", "3840 x 2160"};
+        std::string cur = gets("qRes", "0");
+        int idx = cur == "0.7" ? 1 : (cur == "1.6" ? 2 : 0);
+        if (combo(x, y, 320, items, &idx, 102))
+            sets("qRes", std::vector<std::string>{"0", "0.7", "1.6"}[idx]);
+    }
+    y += 44;
+    drawText(x, y, "Апскейлер", C_DIM);
+    y += 22;
+    {
+        std::vector<std::string> items = {"DLSS 5 · Качество", "DLSS 5 · Баланс",
+                                          "DLSS 5 · Производительность", "FSR 3 · Качество",
+                                          "XeSS 3 · Качество", "Нативное разрешение"};
+        std::string cur = gets("qUpscale", "DLSS 5 · Качество");
+        int idx = 0;
+        for (int i = 0; i < int(items.size()); i++)
+            if (items[i] == cur) idx = i;
+        if (combo(x, y, 320, items, &idx, 103)) sets("qUpscale", items[idx]);
+    }
+    y += 44;
+    drawText(x, y, "Лимит FPS", C_DIM);
+    y += 22;
+    {
+        std::vector<std::string> items = {"60", "90", "120", "Без лимита"};
+        std::string cur = gets("qCap", "60");
+        int idx = 0;
+        for (int i = 0; i < int(items.size()); i++)
+            if (items[i] == cur) idx = i;
+        if (combo(x, y, 320, items, &idx, 104)) sets("qCap", items[idx]);
+    }
+    y += 44;
+    drawText(x, y, "Генерация кадров (MFG)", C_DIM);
+    y += 22;
+    {
+        std::vector<std::string> items = {"Выкл", "2x", "3x", "4x"};
+        std::string cur = gets("qFgMul", "2x");
+        if (cur == "2×") cur = "2x"; // старый формат из веб-версии
+        if (cur == "3×") cur = "3x";
+        if (cur == "4×") cur = "4x";
+        int idx = 1; // 2x по умолчанию
+        for (int i = 0; i < int(items.size()); i++)
+            if (items[i] == cur) idx = i;
+        if (combo(x, y, 320, items, &idx, 105)) sets("qFgMul", items[idx]);
+    }
+    y += 50;
+
+    bool v;
+    auto getBool = [&](const char* k, bool dv) -> bool {
+        if (!S.contains(k)) return dv;
+        if (S[k].is_boolean()) return S[k].get<bool>();
+        if (S[k].is_string()) return S[k].get<std::string>() == "true";
+        return dv;
+    };
+    v = getBool("qRt", false);
+    if (checkbox(x, y, "Ray Tracing (RT)", &v)) setb("qRt", v);
+    y += 30;
+    v = getBool("qRain", true);
+    if (checkbox(x, y, "Rain Fix (чинит мокрые пресеты погоды)", &v)) setb("qRain", v);
+    y += 30;
+    v = getBool("gfxPreload", true);
+    if (checkbox(x, y, "Предзагрузка геометрии (против поп-ина на SATA SSD)", &v))
+        setb("gfxPreload", v);
+    y += 30;
+    v = getBool("gfxVsync", false);
+    if (checkbox(x, y, "V-Sync", &v)) setb("gfxVsync", v);
+    y += 30;
+    v = getBool("copyRt", true);
+    if (checkbox(x, y, "Копировать рантаймы в папку игры", &v)) setb("copyRt", v);
+    y += 44;
+
+    // колонка2 — слайдеры
+    float x2 = x + 470;
+    float y2 = 84;
+    drawText(x2, y2, "До мелочей", C_DIM);
+    y2 += 26;
+    auto getS = [&](const char* k, const char* dv) -> std::string {
+        return S.contains(k) ? (S[k].is_string() ? S[k].get<std::string>()
+                                                 : std::to_string(S[k].get<double>()))
+                             : dv;
+    };
+    {
+        float fv = std::stof(getS("gfxTexPool", "2048"));
+        if (slider(x2, y2, 300, &fv, 512, 4096, "Пул текстур: %d МБ", 201))
+            sets("gfxTexPool", std::to_string(int(fv / 256) * 256));
+    }
+    y2 += 44;
+    {
+        float fv = std::stof(getS("gfxTraffic", "40"));
+        if (slider(x2, y2, 300, &fv, 0, 100, "Плотность трафика: %d%%", 202))
+            sets("gfxTraffic", std::to_string(int(fv)));
+    }
+    y2 += 44;
+    {
+        float fv = std::stof(getS("gfxPop", "45"));
+        if (slider(x2, y2, 300, &fv, 0, 100, "Население: %d%%", 203))
+            sets("gfxPop", std::to_string(int(fv)));
+    }
+    y2 += 44;
+    {
+        float fv = std::stof(getS("gfxAniso", "8"));
+        if (slider(x2, y2, 300, &fv, 0, 16, "Анизотропная фильтрация: %dx", 204))
+            sets("gfxAniso", std::to_string(int(fv)));
+    }
+    y2 += 44;
+    {
+        float fv = std::stof(getS("qBright", "50"));
+        if (slider(x2, y2, 300, &fv, 0, 100, "Яркость: %d", 205)) sets("qBright", std::to_string(int(fv)));
+    }
+    y2 += 54;
+
+    if (button(x2, y2, 300, 44, "СОХРАНИТЬ", true)) {
+        std::string err;
+        if (cfgSave(g_cfg, &err)) {
+            g_dirty = false;
+            logLine(LogLevel::Ok, "настройки сохранены: " + configPath());
+            toast("Сохранено", "конфиг записан");
+        } else {
+            logLine(LogLevel::Err, "сохранение: " + err);
+            toast("Ошибка", err);
+        }
+    }
+    if (button(x2 + 320, y2, 300, 44, "ПРОФИЛЬ RTX 3050")) {
+        auto d = defaultSettings3050();
+        for (auto& [k, val] : d.items()) S[k] = val;
+        S["copyRt"] = getBool("copyRt", true);
+        g_dirty = true;
+        logLine(LogLevel::Ok, "профиль RTX 3050 применён: 1080p, DLSS Q, MFG 2x, cap 60, без RT");
+        toast("Профиль 3050", "стабильный режим применён");
+    }
+    y2 += 60;
+    drawText(x2, y2, g_dirty ? "есть несохранённые изменения" : "всё сохранено", g_dirty ? C_WARN : C_DIM);
+}
+
+void screenSaves() {
+    float x = SIDEBAR + 32, y = 40;
+    drawText(x, y, "СОХРАНЕНИЯ", C_GOLD, 1.6f);
+    y += 40;
+    drawText(x, y, "Импорт сейвов из VODKA и других копий игры", C_DIM);
+    y += 30;
+    if (button(x, y, 260, 38, "НАЙТИ СЕЙВЫ")) {
+        g_saves = game::scanSaves(g_cfg.gameDir);
+        g_saveSel = -1;
+        logLine(LogLevel::Info, "найдено мест с сейвами: " + std::to_string(g_saves.size()));
+        toast("Поиск завершён", std::to_string(g_saves.size()) + " мест найдено");
+    }
+    if (button(x + 280, y, 300, 38, "ВЕРНУТЬ ИМПОРТИРОВАННОЕ В ИГРУ")) {
+        std::string err;
+        if (game::restoreToGame(&err)) toast("Готово", "сейвы возвращены");
+        else toast("Нечего возвращать", err);
+    }
+    y += 54;
+    fillRect(x, y, 900, 300, C_PANEL);
+    if (g_saves.empty()) {
+        drawText(x + 20, y + 20, "Пока ничего не искали. Нажми «НАЙТИ СЕЙВЫ» —", C_DIM);
+        drawText(x + 20, y + 44,
+                 "лаунчер обсмотрит AppData, Documents и папку игры на vodka/skuza/gta.", C_DIM);
+    }
+    float ly = y + 10;
+    for (int i = 0; i < int(g_saves.size()); i++) {
+        bool sel = i == g_saveSel;
+        bool hov = inside(x + 10, ly, 880, 52);
+        fillRect(x + 10, ly, 880, 52, sel ? C_ACC : (hov ? C_PANEL2 : C_SIDE));
+        if (sel) fillRect(x + 10, ly, 4, 52, C_GOLD);
+        drawText(x + 26, ly + 6, g_saves[i].label, C_TEXT, 1.1f);
+        drawText(x + 26, ly + 28, g_saves[i].path, C_DIM);
+        drawText(x + 700, ly + 16, std::to_string(g_saves[i].files) + " файлов", C_GOLD);
+        if (hov && g_click) g_saveSel = i;
+        ly += 58;
+    }
+    y += 312;
+    if (g_saveSel >= 0 && g_saveSel < int(g_saves.size())) {
+        if (button(x, y, 320, 42, "ИМПОРТ В ЛАУНЧЕР", true)) {
+            std::string err;
+            if (game::importSave(g_saves[g_saveSel], &err))
+                toast("Импортировано", g_saves[g_saveSel].label);
+            else toast("Ошибка импорта", err);
+        }
+    }
+    auto imported = game::importedList();
+    drawText(x + 360, y + 6, "Импортировано: " + std::to_string(imported.size()) + " набор(ов)",
+             C_DIM);
+    if (!imported.empty()) {
+        std::string line;
+        for (size_t i = 0; i < imported.size() && i < 4; i++) line += imported[i] + "  ";
+        drawText(x + 360, y + 28, line, C_TEXT);
+    }
+}
+
+void screenLog() {
+    float x = SIDEBAR + 32, y = 40;
+    drawText(x, y, "ЖУРНАЛ", C_GOLD, 1.6f);
+    y += 40;
+    fillRect(x, y, 1050, 640, C_PANEL);
+    auto all = logTail(120);
+    float ly = y + 12 - g_logScroll;
+    g_logScrollMax = int(all.size()) * 20 - 610;
+    if (g_logScrollMax < 0) g_logScrollMax = 0;
+    for (auto& [lv, msg] : all) {
+        if (ly > y - 20 && ly < y + 630) {
+            SDL_FColor c = C_TEXT;
+            if (lv == 1) c = C_OK;
+            if (lv == 2) c = C_WARN;
+            if (lv == 3) c = C_ERR;
+            static const char* tags[] = {" ", "+", "!", "x"};
+            drawText(x + 14, ly, std::string(tags[lv]) + " " + msg, c);
+        }
+        ly += 20;
+    }
+    drawText(x + 14, y + 646, "колесо мыши — прокрутка · лог: " + logFilePath(), C_DIM);
+}
+
+void drawToasts() {
+    float y = 70;
+    Uint64 now = SDL_GetTicks();
+    for (auto it = g_toasts.begin(); it != g_toasts.end();) {
+        if (it->until < now) {
+            it = g_toasts.erase(it);
+            continue;
+        }
+        float w = std::max(textWidth(it->a), textWidth(it->b)) + 44;
+        float x = W - w - 24;
+        fillRect(x, y, w, it->b.empty() ? 40 : 62, C_PANEL2);
+        frameRect(x, y, w, it->b.empty() ? 40 : 62, C_GOLD);
+        drawText(x + 16, y + 10, it->a, C_GOLD, 1.1f);
+        if (!it->b.empty()) drawText(x + 16, y + 34, it->b, C_TEXT);
+        y += 72;
+        ++it;
+    }
+}
+
+// ============ шрифт ============
+
+bool initFont() {
+    std::string fontPath = exeDir() + "/DejaVuSans.ttf";
+    std::string bytes;
+    if (!readFileText(fontPath, &bytes, nullptr)) {
+        logLine(LogLevel::Err, "нет шрифта DejaVuSans.ttf рядом с exe");
+        return false;
+    }
+    static std::vector<unsigned char> buf(bytes.begin(), bytes.end());
+    stbtt_fontinfo font;
+    if (!stbtt_InitFont(&font, buf.data(), stbtt_GetFontOffsetForIndex(buf.data(), 0))) {
+        logLine(LogLevel::Err, "шрифт не распознан");
+        return false;
+    }
+    std::vector<unsigned char> atlas(size_t(ATLAS) * ATLAS, 0);
+    stbtt_BakeFontBitmap(buf.data(), 0, g_px, atlas.data(), ATLAS, ATLAS, FIRST_CP, N_CP, g_ch);
+    // RGBA: белый + альфа
+    std::vector<unsigned char> rgba(size_t(ATLAS) * ATLAS * 4);
+    for (size_t i = 0; i < atlas.size(); i++) {
+        rgba[i * 4] = rgba[i * 4 + 1] = rgba[i * 4 + 2] = 255;
+        rgba[i * 4 + 3] = atlas[i];
+    }
+    g_fontTex = SDL_CreateTexture(g_ren, SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_STATIC, ATLAS,
+                                  ATLAS);
+    if (!g_fontTex) return false;
+    SDL_SetTextureBlendMode(g_fontTex, SDL_BLENDMODE_BLEND);
+    SDL_UpdateTexture(g_fontTex, nullptr, rgba.data(), ATLAS * 4);
+    return true;
+}
+
+// ============ главный цикл ============
+
+void pumpEvents(bool* quit) {
+    g_click = false;
+    g_clickRaw = false;
+    g_wheel = 0;
+    SDL_Event e;
+    while (SDL_PollEvent(&e)) {
+        switch (e.type) {
+        case SDL_EVENT_QUIT:
+        case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
+            *quit = true;
+            break;
+        case SDL_EVENT_MOUSE_MOTION:
+            g_mx = e.motion.x;
+            g_my = e.motion.y;
+            break;
+        case SDL_EVENT_MOUSE_BUTTON_DOWN:
+            if (e.button.button == SDL_BUTTON_LEFT) {
+                g_down = true;
+                g_click = true;
+                g_clickRaw = true;
+                g_mx = e.button.x;
+                g_my = e.button.y;
+            }
+            break;
+        case SDL_EVENT_MOUSE_BUTTON_UP:
+            if (e.button.button == SDL_BUTTON_LEFT) g_down = false;
+            break;
+        case SDL_EVENT_MOUSE_WHEEL:
+            g_wheel = e.wheel.y;
+            break;
+        case SDL_EVENT_TEXT_INPUT:
+            if (g_focus == 1) g_cfg.gameDir += e.text.text;
+            break;
+        case SDL_EVENT_KEY_DOWN:
+            if (e.key.key == SDLK_BACKSPACE) {
+                if (g_focus == 1 && !g_cfg.gameDir.empty()) {
+                    auto& s = g_cfg.gameDir;
+                    while (!s.empty() && (static_cast<unsigned char>(s.back()) & 0xC0) == 0x80)
+                        s.pop_back();
+                    if (!s.empty()) s.pop_back();
+                }
+            } else if (e.key.key == SDLK_RETURN || e.key.key == SDLK_ESCAPE) {
+                g_focus = 0;
+            }
+            break;
+        default:
+            break;
+        }
+    }
+    // пока открыто combo-меню: клики не проходят в контент; клик мимо меню — закрывает его
+    if (g_openCombo >= 0 && g_clickRaw) {
+        bool inHeader = inside(g_ocHX, g_ocHY, g_ocHW, 30);
+        bool inList = inside(g_ocX, g_ocY, g_ocW, 28.f * g_ocN + 4);
+        if (!inHeader && !inList) g_openCombo = -1;
+        g_click = false;
+    }
+}
+
+} // namespace
+
+int run() {
+    SDL_SetMainReady();
+    if (!SDL_Init(SDL_INIT_VIDEO)) {
+        std::fprintf(stderr, "SDL_Init: %s\n", SDL_GetError());
+        return 2;
+    }
+    std::string title = std::string("SAMOGON OT BATI v") + VERSION;
+    g_win = SDL_CreateWindow(title.c_str(), W, H, 0);
+    if (!g_win) {
+        std::fprintf(stderr, "SDL_CreateWindow: %s\n", SDL_GetError());
+        return 2;
+    }
+    g_ren = SDL_CreateRenderer(g_win, nullptr);
+    if (!g_ren) {
+        std::fprintf(stderr, "SDL_CreateRenderer: %s\n", SDL_GetError());
+        return 2;
+    }
+    SDL_SetRenderDrawBlendMode(g_ren, SDL_BLENDMODE_BLEND);
+    if (!initFont()) {
+        // без шрифта работаем всё равно — но это почти наверняка ошибка дистрибутива
+        logLine(LogLevel::Err, "UI работает без шрифта — текст не отобразится");
+    }
+
+    g_cfg = cfgLoad();
+    if (!g_cfg.extra.contains("settings")) {
+        g_cfg.extra["settings"] = defaultSettings3050();
+        logLine(LogLevel::Ok, "профиль RTX 3050 применён по умолчанию");
+    }
+
+    logLine(LogLevel::Ok, std::string("САМОГОН ОТ БАТИ v") + VERSION + " · C++/SDL3 · ядро готово");
+    logLine(LogLevel::Info, "данные: " + dataRoot());
+
+    const bool smoke = getenv("SG_SMOKE") != nullptr;
+    int smokeFrames = 0;
+    bool quit = false;
+    while (!quit) {
+        if (smoke && ++smokeFrames > 150) quit = true;
+        pumpEvents(&quit);
+
+        // колесо над журналом
+        if (g_tab == 4 && g_wheel != 0 && g_mx > SIDEBAR) {
+            g_logScroll -= g_wheel * 40;
+            if (g_logScroll < 0) g_logScroll = 0;
+            if (g_logScroll > g_logScrollMax) g_logScroll = float(g_logScrollMax);
+        }
+
+        setColor(C_BG);
+        SDL_RenderClear(g_ren);
+
+        // сайдбар
+        fillRect(0, 0, SIDEBAR, H, C_SIDE);
+        drawText(24, 24, "SAMOGON", C_GOLD, 1.5f);
+        drawText(24, 52, "OT BATI", C_GOLD, 1.5f);
+        drawText(24, 82, "v" + std::string(VERSION), C_DIM);
+
+        const char* tabs[] = {"ИГРА", "РАНТАЙМЫ", "НАСТРОЙКИ", "СОХРАНЕНИЯ", "ЖУРНАЛ"};
+        for (int i = 0; i < 5; i++) {
+            float ty = 130 + i * 52;
+            bool sel = g_tab == i;
+            if (sel) fillRect(0, ty, 4, 48, C_GOLD);
+            bool hov = inside(0, ty, SIDEBAR, 48);
+            if (hov) fillRect(8, ty, SIDEBAR - 16, 48, sel ? C_ACC : C_PANEL);
+            drawText(28, ty + 15, tabs[i], sel ? C_GOLD : (hov ? C_TEXT : C_DIM), 1.05f);
+            if (hov && g_click) {
+                g_tab = i;
+                g_openCombo = -1;
+            }
+        }
+        drawText(24, H - 76, "данные:", C_DIM);
+        drawText(24, H - 58, "app.dohwio", C_TEXT);
+        drawText(24, H - 40, ".samogon", C_TEXT);
+        drawText(24, H - 22, "GPL-3.0 · фанат", C_DIM);
+
+        // контент
+        switch (g_tab) {
+        case 0: screenGame(); break;
+        case 1: screenRuntimes(); break;
+        case 2: screenSettings(); break;
+        case 3: screenSaves(); break;
+        case 4: screenLog(); break;
+        }
+
+        drawToasts();
+        SDL_RenderPresent(g_ren);
+        SDL_Delay(8);
+    }
+
+    if (g_rtThread.joinable()) g_rtThread.detach();
+    SDL_DestroyTexture(g_fontTex);
+    SDL_DestroyRenderer(g_ren);
+    SDL_DestroyWindow(g_win);
+    SDL_Quit();
+    return 0;
+}
+
+} // namespace sg::ui

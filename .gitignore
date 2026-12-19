@@ -4,3 +4,12 @@ config.json
 rsrc_windows_amd64.syso
 dist/*.zip
 dist/SAMOGON-OT-BATI-v1.2.0/
+native/build-win/
+native/build-lin/
+native/samogon-ot-bati.exe
+native/samogon-native
+native/*.dll
+native/DejaVuSans.ttf
+dist/*.zip
+dist/SAMOGON-OT-BATI-v1.2.0/
+dist/SAMOGON-OT-BATI-v2.0.0/
