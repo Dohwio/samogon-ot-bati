@@ -36,7 +36,7 @@ namespace {
 
 constexpr int W = 1280, H = 800;
 constexpr int SIDEBAR = 208;
-constexpr const char* VERSION = "2.0.0";
+constexpr const char* VERSION = "2.1.0";
 
 // палитра (батина золотая)
 constexpr SDL_FColor C_BG{0.051f, 0.059f, 0.071f, 1};

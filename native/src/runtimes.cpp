@@ -27,9 +27,12 @@ const char* kSdlZip =
 const char* kFsrZip =
     "https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/releases/download/v2.0.0/"
     "FidelityFX-SDK-v2.0.0.zip";
-// Слой VODKA (GPLv3, skuza) — самостоятельность лаунчера: официальный релиз, пин sha256
+// Слой VODKA (GPLv3, skuza) — самостоятельность лаунчера: официальный релиз, пин sha256.
+// Зеркало — на случай недоступности GitHub (из РФ часто так).
 const char* kVodkaZip =
     "https://github.com/skuza-oss/vodka/releases/download/v0.8.1/vodka-win64.zip";
+const char* kVodkaZip2 =
+    "https://git.gtahub.st/skuza/vodka/releases/download/v0.8.1/vodka-win64.zip";
 const char* kVodkaSha = "e12bd35aa927ef22825e6ae130b85f83de66baf06bf6e869c755f0d3662de040";
 
 std::string rtDir(const std::string& id) { return runtimesRoot() + "/" + id; }
@@ -266,9 +269,15 @@ bool runnerInstall(const std::string& dir, net::Progress* pb, std::string* err,
     if (pb) (*pb)(2, "загрузка слоя VODKA (25 МБ)");
     std::string tmp = dir + "/.vodka.zip";
     mkDir(dir);
-    if (!net::download(kVodkaZip, tmp, pb, err)) {
+    std::string derr;
+    if (!net::download(kVodkaZip, tmp, pb, &derr)) {
         std::remove(tmp.c_str());
-        return false;
+        if (pb) (*pb)(2, "GitHub недоступен — пробую зеркало gtahub");
+        if (!net::download(kVodkaZip2, tmp, pb, err)) {
+            std::remove(tmp.c_str());
+            if (err && err->empty()) *err = derr;
+            return false;
+        }
     }
     if (pb) (*pb)(88, "проверка sha256");
     std::string h = sha256File(tmp, err);

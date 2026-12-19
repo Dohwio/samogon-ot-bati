@@ -9,6 +9,7 @@
 #include <map>
 #include <mutex>
 #include <set>
+#include <sstream>
 #include <thread>
 
 #include "core.hpp"
@@ -40,6 +41,26 @@ std::thread g_watch;
 std::atomic<bool> g_running{false};
 std::atomic<bool> g_owned{false}; // мы запускали (можем дать код выхода)
 std::atomic<int64_t> g_pid{0};
+std::atomic<bool> g_runnerMode{false}; // запуск через слой — stdout/stderr в launch.log
+
+// хвост файла (для диагностики падений раннера/игры)
+std::string tailFile(const std::string& p, size_t maxBytes) {
+    std::FILE* f = std::fopen(p.c_str(), "rb");
+    if (!f) return "";
+    std::fseek(f, 0, SEEK_END);
+    long sz = std::ftell(f);
+    long take = sz > (long)maxBytes ? (long)maxBytes : sz;
+    std::fseek(f, sz - take, SEEK_SET);
+    std::string s((size_t)take, '\0');
+    size_t rd = fread(&s[0], 1, (size_t)take, f);
+    std::fclose(f);
+    s.resize(rd);
+    if (sz > take) { // обрезаем первую неполную строку
+        auto nl = s.find('\n');
+        if (nl != std::string::npos) s = s.substr(nl + 1);
+    }
+    return s;
+}
 std::atomic<int64_t> g_lastExit{0};
 std::atomic<bool> g_hadExit{false};
 std::string g_exe;
@@ -125,6 +146,22 @@ void watchLoop(
     g_lastExit = code;
     g_hadExit = true;
 #endif
+    // упало — показываем хвост консоли запуска (почему не работает — видно в журнале)
+    if (g_runnerMode.load() && g_lastExit.load() != 0) {
+        std::string t = tailFile(instanceDir() + "/launch.log", 900);
+        if (!t.empty()) {
+            logLine(LogLevel::Warn, "консоль запуска (хвост launch.log):");
+            std::istringstream ss(t);
+            std::string ln;
+            int shown = 0;
+            while (shown < 5 && std::getline(ss, ln)) {
+                if (!ln.empty()) {
+                    logLine(LogLevel::Warn, "  " + ln);
+                    shown++;
+                }
+            }
+        }
+    }
     g_running = false;
     g_owned = false;
     g_pid = 0;
@@ -467,12 +504,25 @@ bool launch(std::string* err) {
         wdir = wideFromUtf8(c.gameDir);
     }
     logLine(LogLevel::Info, "команда: " + utf8FromWide(wcmd.c_str()));
+    g_runnerMode = !runner.empty();
+    // stdout/stderr запуска → instance/launch.log (иначе «не работает» — вслепую)
+    std::string outLog = instanceDir() + "/launch.log";
+    mkDir(instanceDir());
+    HANDLE hOut = CreateFileW(wideFromUtf8(outLog).c_str(), GENERIC_WRITE, FILE_SHARE_READ,
+                              nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     STARTUPINFOW si{};
     si.cb = sizeof(si);
+    if (hOut != INVALID_HANDLE_VALUE) {
+        si.dwFlags = STARTF_USESTDHANDLES;
+        si.hStdInput = nullptr;
+        si.hStdOutput = hOut;
+        si.hStdError = hOut;
+    }
     PROCESS_INFORMATION pi{};
     BOOL ok = CreateProcessW(nullptr, wcmd.data(), nullptr, nullptr, FALSE,
                              DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP, nullptr, wdir.c_str(),
                              &si, &pi);
+    if (hOut != INVALID_HANDLE_VALUE) CloseHandle(hOut); // ребёнок унаследовал свою копию
     if (!ok) {
         if (err)
             *err = "CreateProcess failed (" + std::to_string(GetLastError()) + ") для " +
@@ -483,9 +533,13 @@ bool launch(std::string* err) {
     SetPriorityClass(pi.hProcess, HIGH_PRIORITY_CLASS); // кадры не дёргаются из-за фона
 #else
     std::string cwd = runner.empty() ? c.gameDir : pathToStr(strToPath(runner).parent_path());
+    g_runnerMode = !runner.empty();
     pid_t child = fork();
     if (child == 0) {
         if (chdir(cwd.c_str()) != 0) _exit(127);
+        std::string outLog = instanceDir() + "/launch.log";
+        mkDir(instanceDir());
+        if (freopen(outLog.c_str(), "w", stdout)) dup2(fileno(stdout), fileno(stderr));
         auto setP = [](const char* k, const std::string& p) {
             if (!p.empty() && dirExists(p)) setenv(k, p.c_str(), 0);
         };

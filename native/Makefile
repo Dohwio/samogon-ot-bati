@@ -1,6 +1,8 @@
-# САМОГОН ОТ БАТИ · сборка C++/SDL3
-#   make linux  — тестовая сборка (Linux, SDL3 из source)
-#   make win    — целевая сборка (Windows x64, llvm-mingw + SDL3-devel-mingw)
+# ПОХМЕЛЬЕ · сборка C++/SDL3
+#   make linux      — тестовая сборка (Linux, SDL3 из source)
+#   make win        — целевая сборка (Windows x64, llvm-mingw + SDL3-devel-mingw)
+#   make setup-win  — установщик Setup.exe (Win32, пейлоад склеивает dist-скрипт)
+#   make setup-test — linux-тест распаковки установщика (--extract)
 
 LLVM   := /home/user/toolchains/llvm-mingw-20261215-ucrt-ubuntu-22.04-x86_64/bin
 WINCXX := $(LLVM)/x86_64-w64-mingw32-clang++
@@ -67,5 +69,44 @@ LIN_OBJS := $(addprefix build-lin/,$(addsuffix .o,$(SRCS_CPP))) \
 samogon-native: $(LIN_OBJS)
 	g++ -o $@ $(LIN_OBJS) -L$(LINSDL)/lib -Wl,-rpath,$(LINSDL)/lib -lSDL3 -lpthread
 
+# ---------- Установщик (свой, Win32 GUI + miniz) ----------
+setup-win: Setup.exe
+
+build-setup/%.o: third_party/%.c
+	@mkdir -p build-setup
+	$(WINCC) -O2 -Ithird_party -c $< -o $@
+
+build-setup/setup.o: installer/setup.cpp
+	@mkdir -p build-setup
+	$(WINCXX) -std=c++17 -O2 -Wall -Ithird_party -mwindows -c $< -o $@
+
+build-setup/miniz.o: third_party/miniz.c
+	@mkdir -p build-setup
+	$(WINCC) -O2 -Ithird_party -c $< -o $@
+
+SETUP_WIN_OBJS := build-setup/setup.o build-setup/miniz.o build-setup/miniz_tdef.o \
+	build-setup/miniz_tinfl.o build-setup/miniz_zip.o
+
+Setup.exe: $(SETUP_WIN_OBJS)
+	$(WINCXX) -mwindows -static -o $@ $(SETUP_WIN_OBJS) \
+	  -lole32 -lshell32 -lshlwapi -lcomctl32 -luuid -lgdi32 -luser32
+
+# linux-тест распаковки: ./setup-test --extract <zip> <dst>
+setup-test: build-st/setup.o build-st/miniz.o build-st/miniz_tdef.o build-st/miniz_tinfl.o build-st/miniz_zip.o
+	g++ -o $@ $^ -pthread
+
+build-st/%.o: third_party/%.c
+	@mkdir -p build-st
+	gcc -O2 -Ithird_party -c $< -o $@
+
+build-st/miniz.o: third_party/miniz.c
+	@mkdir -p build-st
+	gcc -O2 -Ithird_party -c $< -o $@
+
+build-st/setup.o: installer/setup.cpp
+	@mkdir -p build-st
+	g++ -std=c++17 -O2 -Wall -Ithird_party -c $< -o $@
+
 clean:
-	rm -rf build-win build-lin samogon-native samogon-ot-bati.exe
+	rm -rf build-win build-lin build-setup build-st samogon-native samogon-ot-bati.exe \
+	  setup-test Setup.exe
