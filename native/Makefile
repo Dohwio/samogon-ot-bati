@@ -11,13 +11,13 @@ SDLLIB := /home/user/toolchains/SDL3-3.4.22/x86_64-w64-mingw32
 LINSDL := /home/user/toolchains/sdl3-linux
 
 CXXFLAGS := -std=c++17 -O2 -Wall -Wno-unused-function -Isrc -Ithird_party -D_REENTRANT
-SRCS_CPP := main core net runtimes game ui
+SRCS_CPP := main core net runtimes game ui sett
 MINIZ_C  := miniz miniz_tdef miniz_tinfl miniz_zip
 
 # динамическая линковка: рядом лежат SDL3.dll + libc++.dll + libunwind.dll
 WIN_LIBS := -L$(SDLLIB)/lib -lSDL3 \
   -lwinhttp -lshell32 -lole32 -luuid -lgdi32 -luser32 -lwinmm -limm32 \
-  -loleaut32 -lversion -lsetupapi -lhid -lcfgmgr32 -lws2_32 -lntdll -ldxgi -ld3d12
+  -loleaut32 -lversion -lsetupapi -lhid -lcfgmgr32 -lws2_32 -lntdll -ldxgi -ld3d12 -ladvapi32
 
 .PHONY: all win linux clean
 
@@ -34,6 +34,7 @@ build-win/miniz.o: third_party/miniz.c
 	@mkdir -p build-win
 	$(WINCC) -O2 -Ithird_party -c $< -o $@
 
+build-win/sett.o: src/sett_catalog.inc
 build-win/%.o: src/%.cpp
 	@mkdir -p build-win
 	$(WINCXX) $(CXXFLAGS) -I$(SDLLIB)/include -c $< -o $@
@@ -59,6 +60,7 @@ build-lin/miniz.o: third_party/miniz.c
 	@mkdir -p build-lin
 	gcc -O2 -Ithird_party -c $< -o $@
 
+build-lin/sett.o: src/sett_catalog.inc
 build-lin/%.o: src/%.cpp
 	@mkdir -p build-lin
 	g++ $(CXXFLAGS) -I$(LINSDL)/include -c $< -o $@

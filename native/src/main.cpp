@@ -1,5 +1,6 @@
 // ПОХМЕЛЬЕ · точка входа C++/SDL3
 #include <cstdio>
+#include <fstream>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -13,6 +14,7 @@
 
 #include "core.hpp"
 #include "game.hpp"
+#include "sett.hpp"
 #include "miniz.h"
 #include "net.hpp"
 #include "runtimes.hpp"
@@ -31,7 +33,7 @@ static void setEnvVar(const char* k, const char* v) {
 #endif
 }
 
-static const char* VER = "2.4.0";
+static const char* VER = "2.5.0";
 
 // ================= selftest: ноль багов — проверяем всё локально =================
 static int g_fail = 0;
@@ -170,6 +172,75 @@ static int selftest(bool netTest) {
         CHECK(!newerVer("2.5.0", "2.4.1"), "newerVer: 2.4.1 не новее 2.5.0");
         CHECK(newerVer("v2.4.0", "v2.10.0"), "newerVer: 2.10 > 2.4 (числа, не строки)");
         CHECK(!newerVer("2.4.0", "v2.3.9"), "newerVer: префикс v учитывается");
+    }
+
+    // 4д. каталог VODKA: settings.ini, рекомендации по VRAM, бэкапы
+    {
+        CHECK(sett::catalog().size() == 45, "каталог VODKA:45 настроек");
+        CHECK(sett::find("resolution") && sett::find("resolution")->env &&
+                  std::string(sett::find("resolution")->env) == "LARP_RESOLUTION",
+              "resolution -> LARP_RESOLUTION");
+        CHECK(sett::find("rain_fix") && sett::find("rain_fix")->env == nullptr,
+              "rain_fix — settings.ini only");
+        int envCount = 0;
+        for (auto& d : sett::catalog())
+            if (d.env) envCount++;
+        CHECK(envCount == 25, "env-ключей:25 (ground truth)");
+
+        // ini roundtrip во временной папке
+        std::string tmp = instanceDir() + "/t_sett";
+        mkDir(tmp);
+        nlohmann::json S = nlohmann::json::object();
+        sett::set(S, "rain_fix", "on");
+        sett::set(S, "gamma", "7");
+        sett::set(S, "resolution", "2560x1440");
+        std::string ierr;
+        CHECK(sett::iniWrite(tmp, S, &ierr), "iniWrite settings.ini");
+        CHECK(fileExists(sett::iniPath(tmp)), "settings.ini создан");
+        nlohmann::json S2 = nlohmann::json::object();
+        CHECK(sett::iniRead(tmp, S2), "iniRead");
+        CHECK(sett::get(S2, "rain_fix") == "on" && sett::get(S2, "gamma") == "7" &&
+                  sett::get(S2, "resolution") == "2560x1440",
+              "ini roundtrip значений");
+        // битые значения игнорируются
+        nlohmann::json S3 = nlohmann::json::object();
+        std::string bad = sett::iniPath(tmp);
+        { std::ofstream f(bad, std::ios::trunc); f << "frame_rate = 999\n"; }
+        sett::iniRead(tmp, S3);
+        CHECK(sett::get(S3, "frame_rate").empty(), "ini: невалидный выбор отброшен");
+
+        // recommended_preset — дословно как у VODKA
+        auto p6 = sett::recommendedPreset(6);
+        CHECK(std::string(p6.texture) == "2 levels down" && p6.constrained,
+              "preset6 ГБ: Series S + текстуры −2");
+        auto p8 = sett::recommendedPreset(8);
+        CHECK(std::string(p8.console) == "series-s" && std::string(p8.texture) == "default",
+              "preset8 ГБ (RTX 3050): Series S");
+        auto p12 = sett::recommendedPreset(12);
+        CHECK(!p12.constrained, "preset12 ГБ: без ограничений");
+
+        // архитектура по имени (порт VODKA adapter_family)
+        CHECK(game::archFromName("NVIDIA GeForce RTX 3060") == "ampere", "arch3060=ampere");
+        CHECK(game::archFromName("NVIDIA GeForce RTX 4070 SUPER") == "ada", "arch4070=ada");
+        CHECK(game::archFromName("AMD Radeon RX 7900 XTX") == "rdna3", "arch7900=rdna3");
+
+        // бэкап: id-формат как у VODKA
+        std::error_code ec;
+        fs::remove_all(strToPath(tmp + "/7952987A"), ec);
+        std::string berr;
+        CHECK(!sett::backupCreate(tmp, "manual", &berr), "бэкап без сейвов невозможен");
+        mkDir(tmp + "/7952987A/saves");
+        writeFileText(tmp + "/7952987A/saves/save.dat", "x", nullptr);
+        CHECK(sett::backupCreate(tmp, "manual", &berr), "бэкап сейвов создан");
+        auto bl = sett::backupList(tmp);
+        CHECK(!bl.empty() && bl[0].id.rfind("saves-backup-v1-", 0) == 0,
+              "id бэкапа в формате VODKA");
+        writeFileText(tmp + "/7952987A/saves/save.dat", "changed", nullptr);
+        CHECK(sett::backupRestore(tmp, bl[0].id, &berr), "restore бэкапа");
+        std::string back;
+        CHECK(readFileText(tmp + "/7952987A/saves/save.dat", &back, nullptr) && back == "x",
+              "restore вернул исходное содержимое");
+        fs::remove_all(strToPath(tmp), ec);
     }
 
     // 5. zip roundtrip (miniz)

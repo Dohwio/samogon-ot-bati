@@ -90,4 +90,30 @@ bool importSave(const SaveSrc& src, std::string* err); // -> instance/saves/<lab
 bool restoreToGame(std::string* err);                  // instance/saves/* -> gameDir
 std::vector<std::string> importedList();
 
+// ---------- PC Setup (VODKA hardware.rs / pcsetup.rs) ----------
+struct HardwareInfo {
+    std::string gpu;
+    int vramMb = 0;
+    std::string arch;   // ampere/ada/blackwell/rdna2/... (как у VODKA)
+    int vendor = 0;
+    std::string cpu;
+    int cores = 0;
+    int ramMb = 0;
+    std::string os;
+    int dxrTier = -1;   // -1 нет данных;0 нет RT;10 = DXR 1.0;11 = DXR 1.1
+    int hags = -1;      // -1 неизвестно;0 выкл;1 вкл
+    int gpuPref = -1;   // -1 нет записи;0 экономный;1 высокопроизводительный
+    std::string pagefile;
+    std::string nvidiaDriver;
+};
+HardwareInfo hwInfo();
+// классификатор архитектуры по имени адаптера (порт adapter_family из VODKA)
+std::string archFromName(const std::string& adapter);
+// HKCU Software\\Microsoft\\DirectX\\UserGpuPreferences: -1/0/1; поставить «высокопроизводительный»
+int queryGpuPreference(const std::string& exePath);
+bool setGpuPreference(const std::string& exePath, bool high, std::string* err = nullptr);
+// подготовка шейдеров: <runner> run <exe> --execute --console <cons> --prepare-mode full
+// (блокирует до завершения — вызывать из потока)
+bool prepareShaders(const Config& c, std::string* report, std::string* err);
+
 } // namespace sg::game

@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cctype>
 #include <cstdio>
 #include <cstring>
 #include <ctime>
@@ -22,6 +23,7 @@
 
 #include "core.hpp"
 #include "runtimes.hpp"
+#include "sett.hpp"
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -31,6 +33,7 @@
 #include <tlhelp32.h>
 #else
 #include <signal.h>
+#include <sys/utsname.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #endif
@@ -559,13 +562,13 @@ std::vector<std::pair<std::string, std::string>> larpEnv(const Config& c) {
             scaler = "dlss";
             if (up.find("Баланс") != std::string::npos) mode = "balanced";
             else if (up.find("Производ") != std::string::npos) mode = "performance";
-            else mode = "quality";
+            else mode = "ultra quality";
         } else if (up.find("FSR") != std::string::npos) {
             scaler = "fsr";
-            mode = "quality";
+            mode = "ultra quality";
         } else if (up.find("XeSS") != std::string::npos) {
             scaler = "xess";
-            mode = "quality";
+            mode = "ultra quality";
         } else if (up.find("Нативн") != std::string::npos) {
             scaler = "off"; // настоящее нативное разрешение
         }
@@ -620,6 +623,22 @@ std::vector<std::pair<std::string, std::string>> larpEnv(const Config& c) {
         envPut(out, "LARP_TEXTURE_DETAIL", "1 level down");
     else if (tx == "−2 уровня" || tx == "2 levels down")
         envPut(out, "LARP_TEXTURE_DETAIL", "2 levels down");
+
+    // полный каталог VODKA: значения v.* (Settings-экран) перекрывают q*-маппинг;
+    // env-ключи ставим всегда, когда ключ задан (ground truth: crates/larp-game)
+    for (const auto& d : sett::catalog()) {
+        if (!d.env) continue; // ini-only -> settings.ini, не env
+        std::string val = sett::get(S, d.key);
+        if (val.empty()) continue;
+        bool replaced = false;
+        for (auto& [k, v] : out)
+            if (k == d.env) {
+                v = val;
+                replaced = true;
+                break;
+            }
+        if (!replaced) out.push_back({d.env, val});
+    }
 
     return out;
 }
@@ -1102,6 +1121,32 @@ bool launch(std::string* err) {
     auto larpEvs = larpEnv(c); // наши q*-настройки -> LARP_* (иначе настройки мертвы)
     if (!larpEvs.empty())
         logLine(LogLevel::Info, "графика → игра: " + larpEnvSummary(c));
+
+    // --- как у VODKA перед стартом: settings.ini в наш data-dir + авто-бэкап сейвов ---
+    {
+        nlohmann::json S = nlohmann::json::object();
+        try {
+            if (c.extra.contains("settings") && c.extra["settings"].is_object())
+                S = c.extra["settings"];
+        } catch (...) {
+        }
+        std::string ierr;
+        if (!sett::iniWrite(instanceDir(), S, &ierr))
+            logLine(LogLevel::Warn, "settings.ini: " + ierr);
+        std::string berr;
+        if (sett::backupCreate(instanceDir(), "launch", &berr))
+            logLine(LogLevel::Info, "сейвы: авто-бэкап перед запуском");
+        else if (!berr.empty() && berr.find("сейвов нет") == std::string::npos)
+            logLine(LogLevel::Warn, "бэкап сейвов: " + berr);
+    }
+
+    // консоль пресета по VRAM (VODKA recommended_preset): <11 ГБ -> series-s, иначе series-x
+    std::string cons = "series-s";
+    {
+        auto gs = listGpus();
+        double gb = gs.empty() ? 8.0 : gs[0].vramMb / 1024.0;
+        cons = sett::recommendedPreset(gb).console;
+    }
 #ifdef _WIN32
     std::wstring wcmd;
     std::wstring wdir;
@@ -1111,7 +1156,7 @@ bool launch(std::string* err) {
     if (!runner.empty()) {
         // CLI как у VODKA: <runner> run "<exe>" --execute --console series-s
         wcmd = L"\"" + wideFromUtf8(runner) + L"\" run \"" + wideFromUtf8(target) +
-               L"\" --execute --console series-s";
+               L"\" --execute --console " + wideFromUtf8(cons);
         wdir = wideFromUtf8(pathToStr(strToPath(runner).parent_path()));
         // env слоя — наши рантаймы (VODKA просит выставить руками, у нас автоматом)
         auto setP = [](const wchar_t* k, const std::string& p) {
@@ -1120,6 +1165,9 @@ bool launch(std::string* err) {
         setP(L"LARP_DLSS_PATH", runtimesRoot() + "/dlss");
         setP(L"LARP_STREAMLINE_DIR", runtimesRoot() + "/streamline");
         setP(L"LARP_FSR_PATH", runtimesRoot() + "/fsr");
+        // data-dir слоя: settings.ini и сейвы живут в нашем instance (VODKA-раскладка)
+        mkDir(instanceDir());
+        SetEnvironmentVariableW(L"LARP_DATA_DIR", wideFromUtf8(instanceDir()).c_str());
         std::string mfg = runtimesRoot() + "/mfg/MFGUnlocker.dll";
         if (fileExists(mfg))
             SetEnvironmentVariableW(L"LARP_MFG_UNLOCKER", wideFromUtf8(mfg).c_str());
@@ -1209,6 +1257,7 @@ bool launch(std::string* err) {
         setP("LARP_DLSS_PATH", runtimesRoot() + "/dlss");
         setP("LARP_STREAMLINE_DIR", runtimesRoot() + "/streamline");
         setP("LARP_FSR_PATH", runtimesRoot() + "/fsr");
+        setenv("LARP_DATA_DIR", instanceDir().c_str(), 0);
         for (auto& [k, v] : larpEvs) setenv(k.c_str(), v.c_str(), 0);
         if (!larpEvs.empty()) {
             std::string el;
@@ -1217,7 +1266,7 @@ bool launch(std::string* err) {
         }
         if (!runner.empty())
             execl(runner.c_str(), runner.c_str(), "run", target.c_str(), "--execute", "--console",
-                  "series-s", (char*)nullptr);
+                  cons.c_str(), (char*)nullptr);
         else
             execl(target.c_str(), target.c_str(), (char*)nullptr);
         _exit(127);
@@ -1425,6 +1474,417 @@ bool restoreToGame(std::string* err) {
         return false;
     }
     logLine(LogLevel::Ok, "сейвы возвращены: " + std::to_string(total) + " файлов");
+    return true;
+}
+
+
+// ================= PC Setup: железо и подготовка шейдеров =================
+// Портировано с VODKA: launcher hardware.rs (классификатор архитектуры),
+// pcsetup.rs (DXR/HAGS/pagefile/GPU-preference), process/preparation.rs.
+
+namespace {
+
+std::string cpuBrand() {
+#ifdef _WIN32
+    unsigned a = 0, b = 0, c = 0, d = 0;
+    if (__get_cpuid(0x80000000, &a, &b, &c, &d) && a >= 0x80000004) {
+        char brand[49] = {};
+        unsigned* p = (unsigned*)brand;
+        __get_cpuid(0x80000002, &p[0], &p[1], &p[2], &p[3]);
+        __get_cpuid(0x80000003, &p[4], &p[5], &p[6], &p[7]);
+        __get_cpuid(0x80000004, &p[8], &p[9], &p[10], &p[11]);
+        std::string t = trim(brand);
+        if (!t.empty()) return t;
+    }
+    return "CPU неизвестен";
+#else
+    std::ifstream f("/proc/cpuinfo");
+    std::string line;
+    while (std::getline(f, line)) {
+        if (line.rfind("model name", 0) == 0) {
+            auto p = line.find(':');
+            if (p != std::string::npos) return trim(line.substr(p + 1));
+        }
+    }
+    return "CPU неизвестен";
+#endif
+}
+
+std::string osName() {
+#ifdef _WIN32
+    typedef LONG(WINAPI * RtlGetVersion_t)(OSVERSIONINFOW*);
+    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    auto rv = ntdll ? (RtlGetVersion_t)GetProcAddress(ntdll, "RtlGetVersion") : nullptr;
+    OSVERSIONINFOW o{};
+    o.dwOSVersionInfoSize = sizeof(o);
+    if (rv && rv(&o) == 0)
+        return "Windows " + std::to_string(o.dwMajorVersion) + "." + std::to_string(o.dwMinorVersion);
+    return "Windows";
+#else
+    struct utsname u {};
+    if (uname(&u) == 0) return std::string(u.sysname) + " " + u.release;
+    return "Linux";
+#endif
+}
+
+} // namespace
+
+std::string archFromName(const std::string& adapter) {
+    // порт adapter_family из launcher/src-tauri/src/hardware.rs (VODKA)
+    std::string lower = toLower(adapter);
+    if (lower.find("rtx") != std::string::npos) {
+        std::istringstream ss(lower);
+        std::string word;
+        while (ss >> word) {
+            if (word == "blackwell") return "blackwell";
+            if (word == "ada") return "ada";
+            if (word == "quadro") return "turing";
+        }
+    }
+    auto rx = lower.find("rx");
+    if (rx != std::string::npos) {
+        std::string suffix = lower.substr(rx + 2);
+        size_t sp = suffix.find_first_not_of(" \t");
+        suffix = sp == std::string::npos ? "" : suffix.substr(sp);
+        size_t digits = 0;
+        while (digits < suffix.size() && isdigit((unsigned char)suffix[digits])) digits++;
+        if (digits == 4) {
+            char f = suffix[0];
+            if (f == '6') return "rdna2";
+            if (f == '7') return "rdna3";
+            if (f == '9') return "rdna4";
+            return "unknown";
+        }
+    }
+    std::string name = lower;
+    name.erase(std::remove(name.begin(), name.end(), ' '), name.end());
+    struct {
+        const char* model;
+        const char* arch;
+    } table[] = {{"titanrtx", "turing"},   {"rtxa", "ampere"},     {"rtx2050", "ampere"},
+                 {"rtx20", "turing"},      {"gtx16", "turing"},    {"rtx30", "ampere"},
+                 {"rtx40", "ada"},         {"rtx50", "blackwell"}, {"intel(r)arc", "arc"},
+                 {"intelarc", "arc"}};
+    for (auto& t : table)
+        if (name.find(t.model) != std::string::npos) return t.arch;
+    return "unknown";
+}
+
+#ifdef _WIN32
+namespace {
+
+// D3D12 ray tracing tier первого аппаратного адаптера: -1 ошибка, иначе0/10/11
+int probeDxrTier() {
+    IDXGIFactory1* f = nullptr;
+    if (FAILED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), (void**)&f)) || !f) return -1;
+    int tier = -1;
+    for (UINT i = 0;; i++) {
+        IDXGIAdapter1* a = nullptr;
+        if (f->EnumAdapters1(i, &a) == DXGI_ERROR_NOT_FOUND) break;
+        if (!a) continue;
+        DXGI_ADAPTER_DESC1 d{};
+        if (a->GetDesc1(&d) == S_OK && !(d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE)) {
+            ID3D12Device* dev = nullptr;
+            if (SUCCEEDED(D3D12CreateDevice(a, D3D_FEATURE_LEVEL_11_0, __uuidof(ID3D12Device),
+                                            (void**)&dev)) &&
+                dev) {
+#ifdef D3D12_FEATURE_D3D12_OPTIONS5
+                D3D12_FEATURE_DATA_D3D12_OPTIONS5 o5{};
+                if (SUCCEEDED(dev->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS5, &o5,
+                                                       sizeof(o5))))
+                    tier = int(o5.RaytracingTier); // 0 /10 (1.0) /11 (1.1)
+                else
+                    tier = -1;
+#else
+                tier = -1;
+#endif
+                dev->Release();
+            }
+            a->Release();
+            break; // первый аппаратный адаптер — как в PC Setup
+        }
+        a->Release();
+    }
+    f->Release();
+    return tier;
+}
+
+std::string regSz(HKEY root, const wchar_t* sub, const wchar_t* name, bool* found) {
+    if (found) *found = false;
+    wchar_t buf[512];
+    DWORD sz = sizeof(buf) - sizeof(wchar_t), type = 0;
+    LONG r = RegGetValueW(root, sub, name, RRF_RT_REG_SZ, &type, buf, &sz);
+    if (r == ERROR_SUCCESS && type == REG_SZ) {
+        if (found) *found = true;
+        return utf8FromWide(buf);
+    }
+    return "";
+}
+
+int regDword(HKEY root, const wchar_t* sub, const wchar_t* name, bool* found) {
+    if (found) *found = false;
+    DWORD v = 0, sz = sizeof(v), type = 0;
+    LONG r = RegGetValueW(root, sub, name, RRF_RT_REG_DWORD, &type, &v, &sz);
+    if (r == ERROR_SUCCESS && (type == REG_DWORD || type == REG_BINARY)) {
+        if (found) *found = true;
+        return int(v);
+    }
+    return 0;
+}
+
+std::string pagefileText() {
+    // PagingFiles: "C:\pagefile.sys 0 0" = системный; пусто/бито = отключён
+    wchar_t buf[1024];
+    DWORD sz = sizeof(buf) - sizeof(wchar_t), type = 0;
+    const wchar_t* sub = L"SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Memory Management";
+    LONG r = RegGetValueW(HKEY_LOCAL_MACHINE, sub, L"PagingFiles", RRF_RT_REG_MULTI_SZ, &type, buf,
+                          &sz);
+    MEMORYSTATUSEX ms{};
+    ms.dwLength = sizeof(ms);
+    GlobalMemoryStatusEx(&ms);
+    long long totalGb = (long long)(ms.ullTotalPageFile >> 20);
+    long long physGb = (long long)(ms.ullTotalPhys >> 20);
+    if (r != ERROR_SUCCESS || sz <= sizeof(wchar_t))
+        return "файл подкачки не найден (коммит " + std::to_string(totalGb) + " ГБ, ОЗУ " +
+               std::to_string(physGb) + " ГБ)";
+    std::wstring multi(buf, buf + sz / sizeof(wchar_t));
+    std::string first = utf8FromWide(multi.c_str());
+    bool managed = first.find(" 0 0") != std::string::npos || first.find(" 0\r") != std::string::npos;
+    std::string state = managed ? "системный" : "вручную";
+    return first + " (" + state + ", коммит " + std::to_string(totalGb) + " ГБ, ОЗУ " +
+           std::to_string(physGb) + " ГБ)";
+}
+
+std::string nvidiaDriverText() {
+    const wchar_t* cls = L"SYSTEM\\CurrentControlSet\\Control\\Class\\"
+                         L"{4d36e968-e325-11ce-bfc1-08002be10318}";
+    for (int i = 0; i < 16; i++) {
+        wchar_t sub[80];
+        swprintf(sub, 80, L"%s\\%04d", cls, i);
+        bool f1 = false, f2 = false;
+        std::string ver = regSz(HKEY_LOCAL_MACHINE, sub, L"DriverVersion", &f1);
+        std::string desc = regSz(HKEY_LOCAL_MACHINE, sub, L"DriverDesc", &f2);
+        if (f1 && f2 && !ver.empty()) {
+            DWORD vend = 0;
+            bool fv = false;
+            vend = (DWORD)regDword(HKEY_LOCAL_MACHINE, sub, L"VendorId", &fv);
+            if (!fv || vend == 0x10DE || toLower(desc).find("nvidia") != std::string::npos)
+                return desc + ": " + ver;
+        }
+    }
+    return "";
+}
+
+} // namespace
+
+int queryGpuPreference(const std::string& exePath) {
+    if (exePath.empty()) return -1;
+    std::wstring key = L"Software\\Microsoft\\DirectX\\UserGpuPreferences";
+    std::wstring wexe = wideFromUtf8(exePath);
+    bool found = false;
+    std::string v = regSz(HKEY_CURRENT_USER, key.c_str(), wexe.c_str(), &found);
+    if (!found) return -1;
+    return v.find("=2") != std::string::npos ? 1 : 0;
+}
+
+bool setGpuPreference(const std::string& exePath, bool high, std::string* err) {
+    if (exePath.empty()) {
+        if (err) *err = "путь к exe не настроен";
+        return false;
+    }
+    std::wstring key = L"Software\\Microsoft\\DirectX\\UserGpuPreferences";
+    std::wstring wexe = wideFromUtf8(exePath);
+    std::wstring val = high ? L"GpuPreference=2;" : L"GpuPreference=1;";
+    HKEY h = nullptr;
+    LONG r = RegCreateKeyExW(HKEY_CURRENT_USER, key.c_str(), 0, nullptr, 0, KEY_SET_VALUE, nullptr,
+                             &h, nullptr);
+    if (r != ERROR_SUCCESS) {
+        if (err) *err = "RegCreateKeyEx " + std::to_string(r);
+        return false;
+    }
+    r = RegSetValueExW(h, wexe.c_str(), 0, REG_SZ, (const BYTE*)val.c_str(),
+                       DWORD((val.size() + 1) * sizeof(wchar_t)));
+    RegCloseKey(h);
+    if (r != ERROR_SUCCESS) {
+        if (err) *err = "RegSetValueEx " + std::to_string(r);
+        return false;
+    }
+    return true;
+}
+#else  // !_WIN32
+int queryGpuPreference(const std::string&) { return -1; }
+bool setGpuPreference(const std::string&, bool, std::string* err) {
+    if (err) *err = "только Windows";
+    return false;
+}
+#endif
+
+HardwareInfo hwInfo() {
+    HardwareInfo h;
+    auto gpus = listGpus();
+    if (!gpus.empty()) {
+        h.gpu = gpus[0].name;
+        h.vramMb = gpus[0].vramMb;
+        h.vendor = gpus[0].vendor;
+        h.arch = archFromName(h.gpu);
+    }
+    h.cpu = cpuBrand();
+    h.cores = int(std::thread::hardware_concurrency());
+    h.os = osName();
+#ifdef _WIN32
+    MEMORYSTATUSEX ms{};
+    ms.dwLength = sizeof(ms);
+    if (GlobalMemoryStatusEx(&ms)) h.ramMb = int(ms.ullTotalPhys >> 20);
+    h.dxrTier = probeDxrTier();
+    {
+        bool f = false;
+        int m = regDword(HKEY_LOCAL_MACHINE,
+                         L"SYSTEM\\CurrentControlSet\\Control\\GraphicsDrivers", L"HwSchMode", &f);
+        h.hags = !f ? -1 : (m == 2 ? 1 : (m == 1 ? 0 : -1));
+    }
+    h.pagefile = pagefileText();
+    h.nvidiaDriver = nvidiaDriverText();
+    // GPU-preference для нашего exe
+    try {
+        Config cc = cfgLoad();
+        if (!cc.gameDir.empty() && !cc.exe.empty())
+            h.gpuPref = queryGpuPreference(cc.gameDir + "/" + cc.exe);
+    } catch (...) {
+    }
+#else
+    long pages = sysconf(_SC_PHYS_PAGES);
+    long psize = sysconf(_SC_PAGE_SIZE);
+    if (pages > 0 && psize > 0) h.ramMb = int((long long)pages * psize >> 20);
+    h.pagefile = "swap: " + std::to_string(sysconf(_SC_AVPHYS_PAGES) * sysconf(_SC_PAGE_SIZE) >> 20) +
+                 " ГБ свободно";
+#endif
+    return h;
+}
+
+// ---------- подготовка шейдеров (VODKA: --prepare-mode full) ----------
+bool prepareShaders(const Config& c, std::string* report, std::string* err) {
+    std::string rEx;
+    try {
+        if (c.extra.contains("settings") && c.extra["settings"].is_object() &&
+            c.extra["settings"].contains("runner") && c.extra["settings"]["runner"].is_string())
+            rEx = c.extra["settings"]["runner"].get<std::string>();
+    } catch (...) {
+    }
+    std::string runner = resolveRunner(c.gameDir, rEx);
+    if (runner.empty()) {
+        if (err) *err = "слой не найден — сначала запусти игру или установи рантаймы";
+        return false;
+    }
+    std::string perr;
+    std::string target = pickExe(c.gameDir, c.exe, &perr);
+    if (target.empty()) {
+        if (err) *err = "exe игры не найден: " + perr;
+        return false;
+    }
+    std::string cons = "series-s";
+    {
+        auto gs = listGpus();
+        double gb = gs.empty() ? 8.0 : gs[0].vramMb / 1024.0;
+        cons = sett::recommendedPreset(gb).console;
+    }
+    mkDir(instanceDir());
+    const std::string log = instanceDir() + "/shaders.log";
+#ifdef _WIN32
+    std::wstring wcmd = L"\\\"" + wideFromUtf8(runner) + L"\\\" run \\\"" + wideFromUtf8(target) +
+                        L"\\\" --execute --console " + wideFromUtf8(cons) +
+                        L" --prepare-mode full";
+    std::wstring wdir = wideFromUtf8(pathToStr(strToPath(runner).parent_path()));
+    HANDLE hOut = CreateFileW(wideFromUtf8(log).c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+                              CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    if (hOut != INVALID_HANDLE_VALUE) {
+        si.dwFlags = STARTF_USESTDHANDLES;
+        si.hStdOutput = hOut;
+        si.hStdError = hOut;
+    }
+    PROCESS_INFORMATION pi{};
+    BOOL ok = CreateProcessW(nullptr, wcmd.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr,
+                             wdir.c_str(), &si, &pi);
+    if (hOut != INVALID_HANDLE_VALUE) CloseHandle(hOut);
+    if (!ok) {
+        if (err) *err = "запуск подготовки не удался (" + std::to_string(GetLastError()) + ")";
+        return false;
+    }
+    // ждём до15 минут
+    DWORD wait = WaitForSingleObject(pi.hProcess, 15 * 60 * 1000);
+    DWORD code = 1;
+    if (wait == WAIT_OBJECT_0) GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+#else
+    pid_t child = fork();
+    if (child == 0) {
+        if (chdir(pathToStr(strToPath(runner).parent_path()).c_str()) != 0) _exit(127);
+        if (freopen(log.c_str(), "w", stdout)) dup2(fileno(stdout), fileno(stderr));
+        execl(runner.c_str(), runner.c_str(), "run", target.c_str(), "--execute", "--console",
+              cons.c_str(), "--prepare-mode", "full", (char*)nullptr);
+        _exit(127);
+    }
+    if (child < 0) {
+        if (err) *err = "fork failed";
+        return false;
+    }
+    int status = 0;
+    int code = -1;
+    for (int i = 0; i < 900; i++) {
+        pid_t r = waitpid(child, &status, WNOHANG);
+        if (r == child) {
+            code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+            break;
+        }
+        usleep(1000000);
+    }
+    if (code == -1) {
+        kill(child, SIGKILL);
+        waitpid(child, &status, 0);
+        if (err) *err = "подготовка не завершилась за15 минут";
+        return false;
+    }
+#endif
+    // разбор лога (как preparation.rs у VODKA)
+    std::ifstream f(log, std::ios::binary);
+    std::string line, tail;
+    int prepared = -1, total = -1;
+    bool badArgs = false, found = false;
+    while (std::getline(f, line)) {
+        if (line.size() > 4000) line = line.substr(line.size() - 4000);
+        tail = line; // последняя строка для ошибки
+        if (line.find("unexpected argument") != std::string::npos ||
+            line.find("unrecognized") != std::string::npos ||
+            line.find("unknown command") != std::string::npos)
+            badArgs = true;
+        auto p = line.find("prepared ");
+        if (p != std::string::npos) {
+            int n = -1, m = -1;
+            if (sscanf(line.c_str() + p, "prepared %d/%d", &n, &m) == 2 && m > 0) {
+                prepared = n;
+                total = m;
+                found = true;
+            }
+        }
+    }
+#ifdef _WIN32
+    // код выхода уже закрыт выше
+#else
+    (void)code;
+#endif
+    if (badArgs) {
+        if (err) *err = "слой не поддерживает --prepare-mode — обнови рантаймы";
+        return false;
+    }
+    if (!found) {
+        if (err)
+            *err = "итог подготовки не найден" + (tail.empty() ? "" : (": " + tail));
+        return false;
+    }
+    if (report) *report = std::to_string(prepared) + "/" + std::to_string(total) + " шейдеров";
+    logLine(LogLevel::Ok, "подготовка шейдеров: " + *report);
     return true;
 }
 
